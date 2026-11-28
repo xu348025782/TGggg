@@ -950,9 +950,162 @@ async def main():
                 if not dest_now:
                     await event.reply("还没设目标频道，先发 /set_dest @新频道 来设，设好再转发这条。")
                     continue
+                # 无来源批量搬：src_post_id 是一批 (event, message)，
+                # ≤10 直接搬成一组，>10 先发预览帖（前 3 张图），评论区再搬全部
+                if src_ref == "direct_batch":
+                    _items = list(src_post_id or [])
+                    if not _items:
+                        continue
+                    _msgs = sorted([_m for _e, _m in _items], key=lambda m: m.id)
+                    _dl = {_m.id: (_e.client or client) for _e, _m in _items}
+                    total = len(_msgs)
+                    _cap_text = ""
+                    _cap_ents = None
+                    _cap_btns = None
+                    for _m in _msgs:
+                        if _m.text and _m.text.strip():
+                            _cap_text = _m.text.strip()
+                            if "**" in _cap_text:
+                                _cap_text = _cap_text.replace("**", "")
+                                _cap_ents = None
+                            else:
+                                _cap_ents = extract_entities(_m)
+                            _cap_btns = extract_buttons(_m)
+                            break
+                    _cap_text = _cap_text or None
+                    if total <= 10:
+                        print(f"无来源批量共 {total} 个（≤10），直接搬一组", flush=True)
+                        await event.reply(f"收到，开始搬（无来源批量，{total} 个）到 {dest_now}……")
+                        _paths = []
+                        _total_sz = 0
+                        for _m in _msgs:
+                            if max_file_mb and msg_file_size_mb(_m) > max_file_mb:
+                                print(f"  跳过超大文件：{msg_file_size_mb(_m):.0f}MB > {max_file_mb}MB（消息 {_m.id}）", flush=True)
+                                continue
+                            traffic_state["used"] = check_and_reserve_traffic_state(
+                                args.traffic_file, traffic_state,
+                                settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(_m.file.size or 0))
+                            check_disk(tmpdir, min_free_mb, msg_file_size_mb(_m))
+                            _p = await _dl[_m.id].download_media(_m, file=str(tmpdir / f"file_{_m.id}"))
+                            if _p:
+                                _paths.append(_p)
+                                _total_sz += Path(_p).stat().st_size
+                        if not _paths:
+                            await event.reply("搬失败了：这些文件下载不了。")
+                            continue
+                        if len(_paths) == 1:
+                            sent = await send_with_floodwait(
+                                lambda: client.send_file(dest_now, _paths[0], caption=_cap_text,
+                                                         formatting_entities=_cap_ents, parse_mode=None,
+                                                         buttons=_cap_btns),
+                                "发新帖")
+                        else:
+                            sent = await send_with_floodwait(
+                                lambda: client.send_file(dest_now, _paths, caption=_cap_text,
+                                                         formatting_entities=_cap_ents, parse_mode=None,
+                                                         buttons=_cap_btns),
+                                "发新帖")
+                        dest_id = sent.id if hasattr(sent, "id") else sent[0].id
+                        await event.reply(f"搬完了：新帖 {dest_id}（在 {dest_now}），无来源批量 {total} 个，直接搬成一组，没有评论串。")
+                        continue
+                    # >10：先发预览帖，再把全部搬进评论区
+                    preview = pick_preview(_msgs)
+                    print(f"无来源批量共 {total} 个（>10），预览用 {len(preview)} 个，评论区再搬全部 {total} 条", flush=True)
+                    await event.reply(f"收到，开始搬（无来源批量，{total} 个，预览 {len(preview)} 个）到 {dest_now}……")
+                    _files = []
+                    for _m in preview:
+                        if max_file_mb and msg_file_size_mb(_m) > max_file_mb:
+                            print(f"  跳过超大文件：{msg_file_size_mb(_m):.0f}MB > {max_file_mb}MB（消息 {_m.id}）", flush=True)
+                            continue
+                        traffic_state["used"] = check_and_reserve_traffic_state(
+                            args.traffic_file, traffic_state,
+                            settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(_m.file.size or 0))
+                        check_disk(tmpdir, min_free_mb, msg_file_size_mb(_m))
+                        _p = await _dl[_m.id].download_media(_m, file=str(tmpdir / f"file_{_m.id}"))
+                        if _p:
+                            _files.append(_p)
+                    if not _files:
+                        await event.reply("搬失败了：预览文件下载不了。")
+                        continue
+                    try:
+                        if len(_files) == 1:
+                            dest_post = await send_with_floodwait(
+                                lambda: client.send_file(dest_now, _files[0], caption=_cap_text,
+                                                         formatting_entities=_cap_ents, parse_mode=None,
+                                                         buttons=_cap_btns),
+                                "发新帖（预览）")
+                        else:
+                            r = await send_with_floodwait(
+                                lambda: client.send_file(dest_now, _files, caption=_cap_text,
+                                                         formatting_entities=_cap_ents, parse_mode=None,
+                                                         buttons=_cap_btns),
+                                "发新帖（预览）")
+                            dest_post = r[0] if isinstance(r, list) else r
+                    finally:
+                        delete_files(_files)
+                    print(f"预览帖已发：{dest_post.id}", flush=True)
+                    await asyncio.sleep(2)
+                    dest_disc = await client(GetDiscussionMessageRequest(
+                        peer=await client.get_entity(dest_now), msg_id=dest_post.id))
+                    if not dest_disc.messages:
+                        raise ValueError("拿不到目标帖的讨论串，请确认目标频道已绑讨论组")
+                    print(f"目标讨论串根：{dest_disc.messages[0].id}", flush=True)
+                    groups = group_comments(_msgs)
+                    done = 0
+                    for gi, group in enumerate(groups, 1):
+                        files, caption = [], group[0].text or None
+                        cap_ents = extract_entities(group[0])
+                        if caption and "**" in caption:
+                            caption = caption.replace("**", "")
+                            cap_ents = None
+                        for m in group:
+                            if not m.media:
+                                continue
+                            if max_file_mb and msg_file_size_mb(m) > max_file_mb:
+                                print(f"  跳过超大文件：{msg_file_size_mb(m):.0f}MB > {max_file_mb}MB（消息 {m.id}）", flush=True)
+                                continue
+                            traffic_state["used"] = check_and_reserve_traffic_state(
+                                args.traffic_file, traffic_state,
+                                settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(m.file.size or 0))
+                            check_disk(tmpdir, min_free_mb, msg_file_size_mb(m))
+                            p = await _dl[m.id].download_media(m, file=tmpdir)
+                            if p:
+                                files.append(p)
+                        if not files:
+                            continue
+                        for batch_no, batch in enumerate(chunks(files, 10), 1):
+                            batch_mb = sum(Path(p).stat().st_size for p in batch if Path(p).exists()) / (1024 * 1024)
+                            try:
+                                if batch_mb > settings_holder["max_cache_mb"] and len(batch) > 1:
+                                    cap = caption
+                                    cap_e = cap_ents
+                                    for single in batch:
+                                        await send_with_floodwait(
+                                            lambda: client.send_file(dest_now, single, caption=cap,
+                                                                     formatting_entities=cap_e, parse_mode=None,
+                                                                     comment_to=dest_post.id),
+                                            f"媒体评论 {gi} 单张")
+                                        cap = None
+                                        cap_e = None
+                                        delete_files([single])
+                                        await asyncio.sleep(1)
+                                else:
+                                    await send_with_floodwait(
+                                        lambda: client.send_file(dest_now, batch,
+                                                                 caption=caption if batch_no == 1 else None,
+                                                                 formatting_entities=cap_ents if batch_no == 1 else None,
+                                                                 parse_mode=None,
+                                                                 comment_to=dest_post.id),
+                                        f"媒体评论 {gi} 第 {batch_no} 批")
+                            finally:
+                                delete_files(batch)
+                            print(f"  [{gi}/{len(groups)}] 媒体评论已发（{len(batch)} 张）", flush=True)
+                            await asyncio.sleep(1)
+                        done += 1
+                    await event.reply(f"搬完了：新帖 {dest_post.id}（在 {dest_now}），无来源批量 {total} 个，预览 {len(preview)} 个，评论区已搬 {done} 组（共 {total} 条）。")
+                    continue
                 # 无来源直接搬：Bot 收到的文件本身，没有原频道，不知道评论串，只能搬本身
                 if src_ref == "direct":
-                    await event.reply(f"收到，开始搬（无来源，直接搬文件本身）到 {dest_now}……")
                     msg = event.message
                     dl_client = event.client or client
                     # 一组多个内容：等 2 秒让同一组的消息都到齐，再一起搬成一组相册
@@ -1064,6 +1217,107 @@ async def main():
 
     asyncio.create_task(daily_report_loop())
 
+    # --- 无来源批量：一次转多个时，Telegram 不带总数，只能回数字告诉它 ---
+    # 单张：等 3 秒没新消息就直接搬，不问；多张：问“这次一共转了几个？”，
+    # 回数字定边界；写多了 30 秒没新消息就按实际收到的搬，180 秒不回也按实际搬；
+    # 写少了多出来的留下来当下一批再问一次；中间回新数字可改，回“够了”直接搬。
+    direct_state = {"items": [], "task": None, "asking": False,
+                    "expected": None, "force": False, "last_arrival": 0.0, "asked_at": 0.0}
+
+    async def enqueue_direct_batch(items):
+        if not items:
+            return
+        first_event = items[0][0]
+        await queue.put((first_event, "direct_batch", list(items)))
+        print(f"已入队（无来源批量）：{len(items)} 个，队列 {queue.qsize()} 条", flush=True)
+
+    async def direct_batch_task():
+        def _take(n):
+            batch = direct_state["items"][:n]
+            direct_state["items"] = direct_state["items"][n:]
+            return batch
+        try:
+            while True:
+                if not direct_state["items"]:
+                    return
+                # 等 3 秒没新消息，认为这一波到齐了
+                while True:
+                    await asyncio.sleep(0.5)
+                    if not direct_state["items"]:
+                        return
+                    if time.time() - direct_state["last_arrival"] >= 3.0:
+                        break
+                if len(direct_state["items"]) == 1:
+                    await enqueue_direct_batch(_take(1))
+                    continue
+                # 多张：问总数
+                direct_state["asking"] = True
+                direct_state["expected"] = None
+                direct_state["force"] = False
+                direct_state["asked_at"] = time.time()
+                _ask_event = direct_state["items"][-1][0]
+                try:
+                    await _ask_event.reply(
+                        f"无来源批量：已收到 {len(direct_state['items'])} 个，这次一共转了几个？"
+                        f"回个数字（比如 {len(direct_state['items'])}），写多了 30 秒没新消息就按实际收到的搬，"
+                        f"中间可以再回数字改，或回“够了”直接搬。")
+                except Exception:
+                    pass
+                while True:
+                    await asyncio.sleep(0.5)
+                    if direct_state["force"]:
+                        break
+                    exp = direct_state["expected"]
+                    if exp is not None:
+                        if exp <= len(direct_state["items"]):
+                            break
+                        if time.time() - direct_state["asked_at"] > 30:
+                            break
+                        if time.time() - direct_state["last_arrival"] > 10:
+                            break
+                        continue
+                    if time.time() - direct_state["asked_at"] > 180:
+                        break
+                direct_state["asking"] = False
+                exp = direct_state["expected"]
+                direct_state["expected"] = None
+                direct_state["force"] = False
+                current = list(direct_state["items"])
+                if not current:
+                    continue
+                if exp is not None and exp < len(current):
+                    await enqueue_direct_batch(_take(exp))
+                    continue
+                if exp is not None and exp > len(current):
+                    try:
+                        await current[0][0].reply(
+                            f"只收到 {len(current)} 个（你说的 {exp} 没到齐），按 {len(current)} 个搬。")
+                    except Exception:
+                        pass
+                await enqueue_direct_batch(_take(len(current)))
+        finally:
+            direct_state["task"] = None
+            direct_state["asking"] = False
+
+    async def add_direct_item(event):
+        if not dest_holder["channel"]:
+            await event.reply("还没设目标频道，先发 /set_dest @新频道 来设，设好再转发这条。")
+            return
+        _mid = event.message.id
+        key = ("direct", event.chat_id, _mid)
+        now = time.time()
+        if key in recent and now - recent[key] < 300:
+            return
+        if any(m.id == _mid for _e, m in direct_state["items"]):
+            return
+        recent[key] = now
+        direct_state["items"].append((event, event.message))
+        direct_state["last_arrival"] = time.time()
+        print(f"无来源批量已收：{len(direct_state['items'])} 个（消息 {_mid}）", flush=True)
+        t = direct_state.get("task")
+        if t is None or t.done():
+            direct_state["task"] = asyncio.create_task(direct_batch_task())
+
     # 命令 + 转发处理，供用户号和 Bot 共用：Bot 收到带来源的转发也走这里入队
     # 菜单输入状态：点菜单按钮后，下一步发的消息当成那个设置的输入值
     pending_input = {"type": None}
@@ -1119,6 +1373,22 @@ async def main():
 
     async def process_event(event):
         text = (event.message.text or "").strip()
+        # 无来源批量等总数：正在问总数时，纯数字 / “够了” 当成总数回答
+        if direct_state.get("asking") and not event.message.media and text:
+            if text in ("够了", "就这些", "/done", "done"):
+                direct_state["force"] = True
+                await event.reply("收到，按现在收到的搬。")
+                return
+            _mnum = re.fullmatch(r"(\d+)\s*个?", text)
+            if _mnum:
+                v = int(_mnum.group(1))
+                if v <= 0:
+                    await event.reply("总数要大于 0，回个数字，比如 53。")
+                    return
+                direct_state["expected"] = v
+                if v > len(direct_state["items"]):
+                    await event.reply(f"收到，总数 {v} 个，已收到 {len(direct_state['items'])} 个，还差 {v - len(direct_state['items'])} 个，等收齐就搬。")
+                return
         # 菜单等待输入：点按钮后发的下一条消息当成输入值
         if pending_input.get("type") and not text.startswith("/"):
             ptype = pending_input["type"]
@@ -1488,21 +1758,8 @@ async def main():
             # 直接把 Bot 收到的这个文件本身搬到目标频道，不用知道原频道。
             # 注意：这种不知道原帖，就搬不了评论串，只能搬帖子本身。
             if event.message.media:
-                if not dest_holder["channel"]:
-                    await event.reply("还没设目标频道，先发 /set_dest @新频道 来设，设好再转发这条。")
-                    return
-                # 一组多个内容（相册）是多个消息共用一个 grouped_id，只入队一次，worker 里一次搬一组
-                _gid = getattr(event.message, "grouped_id", None)
-                if _gid:
-                    key = ("direct_group", event.chat_id, _gid)
-                else:
-                    key = ("direct", event.chat_id, event.message.id)
-                now = time.time()
-                if key in recent and now - recent[key] < 300:
-                    return
-                recent[key] = now
-                await queue.put((event, "direct", event.message.id))
-                print(f"已入队（无来源直接搬）：Bot 消息 {event.message.id}，队列 {queue.qsize()} 条", flush=True)
+                # 无来源批量：先收进批量里，单张直接搬，多张问总数再搬
+                await add_direct_item(event)
                 return
             # 没带转发也没带链接也没文件就静默忽略，不回“没看懂”，不然自己发的回执会循环触发
             return
