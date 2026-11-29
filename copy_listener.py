@@ -56,6 +56,7 @@ copy_listener.py — 把喜欢的帖子转发给这个号，它就自动搬运
 """
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -294,6 +295,31 @@ def pick_preview(pool):
     return pool[:1]
 
 
+def preview_candidates(pool):
+    """预览候选：按顺序排好的图（前面是视频就往后扫，跳过视频找图片），最多 15 张，
+    下来按内容去重，凑够 5 张不一样的为止；没图用第 1 个视频；既没图也没视频用第 1 条。"""
+    photos = [m for m in pool if _is_photo_msg(m)]
+    if photos:
+        return photos[:15]
+    videos = [m for m in pool if _is_video_msg(m)]
+    if videos:
+        return videos[:1]
+    return pool[:1]
+
+
+def file_md5(path):
+    """文件内容的 md5，算不出来就返回 None。同一张图在频道里发两遍，
+    文件 ID 不一样，但内容一样，md5 一样，靠这个去重。"""
+    try:
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
 def check_disk(tmpdir, min_free_mb, need_mb=0):
     free = shutil.disk_usage(tmpdir).free / (1024 * 1024)
     if free - need_mb < min_free_mb:
@@ -441,20 +467,45 @@ def check_and_reserve_traffic_state(path, state, limit_gb, mode, size_bytes):
     return state["used"]
 
 
+KOMARI_NET_FILE = "/opt/komari/net_static.json"
+
+
+def server_traffic_gb(day_str):
+    """Komari 探针记的服务器总流量（网卡 eth0，10 分钟一个采样），
+    day_str 如 2026-11-28，返回那天收发合计多少 GB，拿不到就返回 None。"""
+    try:
+        with open(KOMARI_NET_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        samples = (d.get("interfaces") or {}).get("eth0") or []
+        day = datetime.strptime(day_str, "%Y-%m-%d").date()
+        tz = ZoneInfo("Asia/Shanghai")
+        start = datetime(day.year, day.month, day.day, tzinfo=tz).timestamp()
+        end = start + 86400
+        total = sum((s.get("rx", 0) + s.get("tx", 0))
+                    for s in samples if start <= s.get("timestamp", 0) < end)
+        if not total:
+            return None
+        return total / 1024 ** 3
+    except Exception:
+        return None
+
+
 def daily_report_text(state, limit_gb, mode, day_str):
-    """给某一天的日报文字。day_str 如 2026-11-26。"""
+    """给某一天的日报文字。day_str 如 2026-11-26，一行一个数据。"""
     d = (state.get("days", {}) or {}).get(day_str, {"bytes": 0, "files": 0})
     used_gb = state["used"] / 1024**3
+    server_gb = server_traffic_gb(day_str)
+    lines = [f"昨日流量统计（{day_str}）",
+             f"搬运：{d['bytes'] / 1024**3:.2f}GB",
+             f"搬了：{d['files']} 个文件",
+             f"服务器总流量：{server_gb:.2f}GB" if server_gb is not None else "服务器总流量：未知"]
     if limit_gb:
-        remain = limit_gb - used_gb
-        return (f"昨日流量统计（{day_str}）：\n"
-                f"昨日用了 {d['bytes'] / 1024**3:.2f}GB，搬了 {d['files']} 个文件\n"
-                f"本账期（{state['month']} 起，每月 {state.get('reset_day', 1)} 号清零）"
-                f"累计用了 {used_gb:.2f}GB / {limit_gb}GB，还剩 {remain:.2f}GB\n"
-                f"（{mode}，x{traffic_mult(mode)}）")
-    return (f"昨日流量统计（{day_str}）：\n"
-            f"昨日用了 {d['bytes'] / 1024**3:.2f}GB，搬了 {d['files']} 个文件\n"
-            f"本账期累计用了 {used_gb:.2f}GB（不限额）")
+        lines.append(f"本账期累计：{used_gb:.2f}GB / {limit_gb}GB")
+        lines.append(f"还剩：{limit_gb - used_gb:.2f}GB")
+    else:
+        lines.append(f"本账期累计：{used_gb:.2f}GB（不限额）")
+    lines.append(f"（{mode}，x{traffic_mult(mode)}）")
+    return "\n".join(lines)
 
 
 async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
@@ -658,15 +709,17 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
     # 评论区搬全部内容；总览图里没进预览的多余部分，放评论区开头，不会丢 ---
     preview_dest_post = None
     preview_count = 0
+    preview_hashes = set()
     intro_leftover = []
     if not adjacent_scan and has_comments:
         _pool = [m for m in src_group if getattr(m, "media", None)] + list(comments)
         if any(getattr(m, "media", None) for m in _pool):
-            _preview = pick_preview(_pool)
-            preview_count = len(_preview)
-            print(f"真实评论串共 {len(comments)} 条，预览用 {preview_count} 个", flush=True)
+            _preview_cands = preview_candidates(_pool)
             _files = []
-            for m in _preview:
+            _kept_ids = set()
+            for m in _preview_cands:
+                if len(_files) >= 5:
+                    break
                 if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                     raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
                 traffic_state["used"] = check_and_reserve_traffic_state(
@@ -675,7 +728,20 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 check_disk(tmpdir, min_free_mb, msg_file_size_mb(m))
                 p = await client.download_media(m, file=tmpdir)
                 if p:
+                    _h = file_md5(p)
+                    if _h is not None and _h in preview_hashes:
+                        print(f"  预览跳过重复图片（消息 {m.id}，内容和前面一张一样）", flush=True)
+                        try:
+                            Path(p).unlink()
+                        except Exception:
+                            pass
+                        continue
+                    if _h is not None:
+                        preview_hashes.add(_h)
                     _files.append(p)
+                    _kept_ids.add(m.id)
+            preview_count = len(_files)
+            print(f"真实评论串共 {len(comments)} 条，预览用 {preview_count} 个（已去重）", flush=True)
             if not _files:
                 raise ValueError("源帖没有能下载的文件")
             try:
@@ -691,9 +757,8 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             finally:
                 delete_files(_files)
             print(f"预览帖已发：{preview_dest_post.id}", flush=True)
-            _preview_ids = {m.id for m in _preview}
             intro_leftover = [m for m in src_group
-                              if getattr(m, "media", None) and m.id not in _preview_ids]
+                              if getattr(m, "media", None) and m.id not in _kept_ids]
     if adjacent_scan and comments:
         # 总数 = 总览本身带媒体（有的话）+ 后面紧挨着的内容；总览纯文字时就是 comments 的条数
         pool = [m for m in src_group if getattr(m, "media", None)] + list(comments)
@@ -732,13 +797,13 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 delete_files(_files)
             print(f"目标新帖已发（直接搬一组）：{preview_dest_post.id}", flush=True)
             return preview_dest_post.id, 0, 0, 0
-        # >10：先发预览帖（前 5 张图，图不足 5 张全取，没图用第 1 个视频），
-        # 再把全部内容（含预览那几张）搬进评论区
-        preview = pick_preview(pool)
-        preview_count = len(preview)
-        print(f"相邻内容共 {total_items} 条（>10），预览用 {len(preview)} 个，评论区再搬全部 {total_items} 条", flush=True)
+        # >10：先发预览帖（前 5 张不一样的图，图不足 5 张全取，没图用第 1 个视频），
+        # 再把全部内容搬进评论区（预览里出现过的图，评论区里不再重复）
+        _preview_cands = preview_candidates(pool)
         _files = []
-        for m in preview:
+        for m in _preview_cands:
+            if len(_files) >= 5:
+                break
             if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                 raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
             traffic_state["used"] = check_and_reserve_traffic_state(
@@ -747,7 +812,19 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             check_disk(tmpdir, min_free_mb, msg_file_size_mb(m))
             p = await client.download_media(m, file=tmpdir)
             if p:
+                _h = file_md5(p)
+                if _h is not None and _h in preview_hashes:
+                    print(f"  预览跳过重复图片（消息 {m.id}，内容和前面一张一样）", flush=True)
+                    try:
+                        Path(p).unlink()
+                    except Exception:
+                        pass
+                    continue
+                if _h is not None:
+                    preview_hashes.add(_h)
                 _files.append(p)
+        preview_count = len(_files)
+        print(f"相邻内容共 {total_items} 条（>10），预览用 {preview_count} 个（已去重），评论区再搬全部 {total_items} 条", flush=True)
         if not _files:
             raise ValueError("源帖没有能下载的文件")
         try:
@@ -763,7 +840,7 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
         finally:
             delete_files(_files)
         print(f"预览帖已发：{preview_dest_post.id}", flush=True)
-        # 评论区搬全部，包含预览那几张
+        # 评论区搬全部内容，包含预览那几张
         comments = pool
     if preview_dest_post is not None:
         dest_post = preview_dest_post
@@ -1139,12 +1216,13 @@ async def main():
                             continue
                         await event.reply(f"搬完了\n搬到：{_dest_name}\n批量：{total} 个\n分组：{_posts} 组\n评论区：无")
                         continue
-                    # 预览+评论：先发预览帖，再把全部搬进评论区（选 2 时不管几个都走这里）
-                    preview = pick_preview(_msgs)
-                    print(f"无来源批量共 {total} 个，预览用 {len(preview)} 个，评论区再搬全部 {total} 条", flush=True)
-                    await event.reply(f"收到，开始搬\n搬到：{_dest_name}\n批量：{total} 个\n预览：{len(preview)} 个")
+                    # 预览+评论：先发预览帖（前 5 张不一样的图），再把剩下的搬进评论区（选 2 时不管几个都走这里）
+                    _preview_cands = preview_candidates(_msgs)
+                    _preview_hashes = set()
                     _files = []
-                    for _m in preview:
+                    for _m in _preview_cands:
+                        if len(_files) >= 5:
+                            break
                         if settings_holder["max_file_mb"] and msg_file_size_mb(_m) > settings_holder["max_file_mb"]:
                             print(f"  跳过超大文件：{msg_file_size_mb(_m):.0f}MB > {settings_holder['max_file_mb']}MB（消息 {_m.id}）", flush=True)
                             continue
@@ -1154,7 +1232,20 @@ async def main():
                         check_disk(tmpdir, settings_holder["min_free_mb"], msg_file_size_mb(_m))
                         _p = await _await_cancellable(_dl[_m.id].download_media(_m, file=str(tmpdir / f"file_{_m.id}")), cancel_event)
                         if _p:
+                            _h = file_md5(_p)
+                            if _h is not None and _h in _preview_hashes:
+                                print(f"  预览跳过重复图片（消息 {_m.id}，内容和前面一张一样）", flush=True)
+                                try:
+                                    Path(_p).unlink()
+                                except Exception:
+                                    pass
+                                continue
+                            if _h is not None:
+                                _preview_hashes.add(_h)
                             _files.append(_p)
+                    preview = _files
+                    print(f"无来源批量共 {total} 个，预览用 {len(preview)} 个（已去重），评论区再搬全部 {total} 条", flush=True)
+                    await event.reply(f"收到，开始搬\n搬到：{_dest_name}\n批量：{total} 个\n预览：{len(preview)} 个")
                     if not _files:
                         await event.reply("搬失败了：预览文件下载不了。")
                         continue
