@@ -61,6 +61,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -74,7 +75,8 @@ from telethon import Button, TelegramClient, events
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import DocumentAttributeVideo, PeerChannel
+from telethon.utils import is_video as _telethon_is_video
 
 DEST_FILE = Path("dest_channel.txt")
 SETTINGS_FILE = Path("settings.json")
@@ -196,6 +198,94 @@ def extract_entities(msg):
     if not ents:
         return None
     return list(ents)
+
+
+def _video_thumb_attrs(path):
+    """给视频补封面和真实时长/宽高，返回 (封面路径, [DocumentAttributeVideo])。
+
+    Telethon 自带的解析器（hachoir）读不出某些 .MOV（HEVC、信息块 moov 在文件尾），
+    上传时就按时长 0、宽高 1x1 发，Telegram 服务器也生成不出封面，客户端显示空白。
+    这里用 ffprobe 读真实信息、ffmpeg 截第 1 秒那帧当封面（320 以内、小于 200KB）。
+    哪一步失败都返回 (None, None) 或 (None, 属性)，调用方按原来那样发，不会因此失败。
+    """
+    try:
+        p = str(path)
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height",
+             "-show_entries", "format=duration",
+             "-of", "json", p],
+            capture_output=True, text=True, timeout=30)
+        info = json.loads(r.stdout or "{}")
+        stream = (info.get("streams") or [{}])[0]
+        w = int(stream.get("width") or 0)
+        h = int(stream.get("height") or 0)
+        dur = float((info.get("format") or {}).get("duration") or 0)
+        if not w or not h:
+            return None, None
+        attrs = [DocumentAttributeVideo(
+            duration=int(round(dur)) or 1, w=w, h=h, supports_streaming=True)]
+        thumb = str(Path(p).with_name(Path(p).name + ".thumb.jpg"))
+        made = False
+        for ss in ("1", "0"):
+            r2 = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", ss, "-i", p,
+                 "-frames:v", "1", "-vf", "scale=320:320:force_original_aspect_ratio=decrease",
+                 "-q:v", "5", thumb],
+                capture_output=True, text=True, timeout=120)
+            if r2.returncode == 0 and Path(thumb).exists() and Path(thumb).stat().st_size > 0:
+                made = True
+                break
+        if not made:
+            return None, attrs
+        if Path(thumb).stat().st_size > 200 * 1024:
+            r3 = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", "1", "-i", p,
+                 "-frames:v", "1", "-vf", "scale=256:256:force_original_aspect_ratio=decrease",
+                 "-q:v", "8", thumb],
+                capture_output=True, text=True, timeout=120)
+            if r3.returncode != 0 or not Path(thumb).exists():
+                return None, attrs
+        return thumb, attrs
+    except Exception as e:
+        print(f"  [封面] 生成失败（{e}），按无封面发", flush=True)
+        return None, None
+
+
+def _install_video_thumb_hook(client):
+    """包一层 client._file_to_media：发视频文件时自动补封面和真实属性。
+
+    直接传 thumb=/attributes= 给 send_file 只对单文件生效，相册那条路
+    （Telethon 的 _send_album）根本不透传这两个参数，所以在这里统一拦截最稳，
+    单发和相册、预览和评论区都覆盖。没装 ffmpeg 或生成失败时原样发。
+    """
+    orig = client._file_to_media
+
+    async def _file_to_media_with_thumb(file, *args, **kwargs):
+        thumb = None
+        try:
+            if kwargs.get("thumb") is None and kwargs.get("attributes") is None \
+                    and not kwargs.get("force_document") \
+                    and not kwargs.get("video_note") and not kwargs.get("voice_note"):
+                p = file if isinstance(file, (str, Path)) else getattr(file, "name", None)
+                if p and isinstance(p, (str, Path)) and _telethon_is_video(str(p)):
+                    thumb, attrs = _video_thumb_attrs(p)
+                    if thumb:
+                        kwargs["thumb"] = thumb
+                    if attrs:
+                        kwargs["attributes"] = attrs
+        except Exception:
+            pass
+        try:
+            return await orig(file, *args, **kwargs)
+        finally:
+            if thumb:
+                try:
+                    Path(thumb).unlink()
+                except Exception:
+                    pass
+
+    client._file_to_media = _file_to_media_with_thumb
 
 
 async def _send_file(client, dest, files, caption=None, entities=None, buttons=None,
@@ -508,10 +598,37 @@ def daily_report_text(state, limit_gb, mode, day_str):
     return "\n".join(lines)
 
 
+async def _require_dest_discussion(client, dest_channel):
+    """评论区要放进目标帖的讨论串：目标频道没绑讨论组就直接报清楚，别等发完预览帖才失败。
+    查不到链接状态（网络问题）时不拦，后面拿讨论串那步再说。"""
+    try:
+        _full = await client(GetFullChannelRequest(await client.get_entity(dest_channel)))
+    except Exception:
+        return
+    if not getattr(_full.full_chat, "linked_chat_id", None):
+        raise ValueError("目标频道没绑讨论组，评论区放不进去：请先在频道设置里给目标频道绑一个讨论组，再重新搬")
+
+
+async def _dest_discussion_root(client, dest_channel, dest_post_id):
+    """拿目标帖的讨论串根。刚发完帖子讨论串可能还没建好，重试几次；最后拿不到就报清楚。"""
+    await _require_dest_discussion(client, dest_channel)
+    _last = None
+    for _try in range(3):
+        try:
+            _disc = await client(GetDiscussionMessageRequest(
+                peer=await client.get_entity(dest_channel), msg_id=dest_post_id))
+            if _disc.messages:
+                return _disc.messages[0]
+        except Exception as e:
+            _last = e
+        await asyncio.sleep(3)
+    raise ValueError("拿不到目标帖的讨论串，请确认目标频道已绑讨论组") from _last
+
+
 async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                    max_file_mb=10240, max_cache_mb=10240, min_free_mb=500,
                    traffic_file="traffic.json", traffic_limit_gb=6000, traffic_mode="both",
-                   traffic_state=None):
+                   traffic_state=None, on_progress=None):
     """搬一条帖子 + 它的评论串（如果有）。返回 (新帖ID, 源评论条数, 已搬组数)。
     源帖没有评论串时也照样搬帖子本身，返回 (新帖ID, 0, 0)。"""
     if traffic_state is None:
@@ -535,18 +652,22 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             src_group = [src_post]
     if len(src_group) > 1:
         print(f"源帖是相册，共 {len(src_group)} 张，一起搬", flush=True)
+    # 相册的评论串挂在第 1 张上：转的是第 2 张及以后时，也要按第 1 张的编号去找评论串
+    # （只按触发的那张找会报无效，讨论组里那张的根消息下也没有回复）
+    thread_post_id = src_group[0].id if src_group else src_post_id
+    src_group_ids = {m.id for m in src_group}
 
     # --- 源评论串：有就读，没有也不报错，只搬帖子本身 ---
     comments = []
     has_comments = False
     adjacent_scan = False  # 方法5：后面紧挨着扫出来的内容，不是真正的评论串
     try:
-        disc = await client(GetDiscussionMessageRequest(peer=src_entity, msg_id=src_post_id))
+        disc = await client(GetDiscussionMessageRequest(peer=src_entity, msg_id=thread_post_id))
         if disc.messages:
             src_root = disc.messages[0]
-            print(f"源帖 {src_post_id}，讨论串根 {src_root.id}，开始读评论……", flush=True)
+            print(f"源帖 {thread_post_id}，讨论串根 {src_root.id}，开始读评论……", flush=True)
             has_comments = True
-            async for m in client.iter_messages(src_entity, reply_to=src_post_id):
+            async for m in client.iter_messages(src_entity, reply_to=thread_post_id):
                 comments.append(m)
                 if limit and len(comments) >= limit:
                     break
@@ -558,7 +679,7 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
         print(f"GetDiscussionMessage 失败（{e}），改用直接读回复试试……", flush=True)
         # 备用办法：直接按 reply_to 读评论，有些频道 GetDiscussionMessage 拿不到，但直接读回复能拿到
         try:
-            async for m in client.iter_messages(src_entity, reply_to=src_post_id):
+            async for m in client.iter_messages(src_entity, reply_to=thread_post_id):
                 comments.append(m)
                 if limit and len(comments) >= limit:
                     break
@@ -580,13 +701,13 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                     print("频道没绑讨论组，改用扫附近消息试试……", flush=True)
                     # 没绑讨论组时，回复可能就存在同一频道里，直接扫主帖后面 100 条
                     try:
-                        async for _m in client.iter_messages(src_entity, min_id=src_post_id, max_id=src_post_id + 500):
+                        async for _m in client.iter_messages(src_entity, min_id=thread_post_id, max_id=thread_post_id + 500):
                             _rt = getattr(_m, "reply_to_msg_id", None)
                             if _rt is None:
                                 _rh = getattr(_m, "reply_to", None)
                                 if _rh is not None:
                                     _rt = getattr(_rh, "reply_to_msg_id", None)
-                            if _rt == src_post_id:
+                            if _rt == thread_post_id:
                                 comments.append(_m)
                                 if limit and len(comments) >= limit:
                                     break
@@ -597,8 +718,8 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                         else:
                             print("没找到回复主帖的，改用扫后面紧挨着的内容试试……", flush=True)
                             try:
-                                async for _m in client.iter_messages(src_entity, min_id=src_post_id, max_id=src_post_id + 500, reverse=True):
-                                    if _m.id == src_post_id:
+                                async for _m in client.iter_messages(src_entity, min_id=thread_post_id, max_id=thread_post_id + 500, reverse=True):
+                                    if _m.id in src_group_ids:
                                         continue
                                     _txt = raw_text_of(_m)
                                     if "#" in _txt:
@@ -628,7 +749,7 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                     _root = None
                     async for _m in client.iter_messages(_linked, limit=50):
                         _fwd = getattr(_m, "fwd_from", None)
-                        if _fwd and getattr(_fwd, "channel_post", None) == src_post_id:
+                        if _fwd and getattr(_fwd, "channel_post", None) == thread_post_id:
                             _root = _m
                             break
                     if not _root:
@@ -653,13 +774,13 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 print(f"讨论组办法也失败（{e3}），改用扫附近消息试试……", flush=True)
                 # 第四办法：直接扫主帖后面 100 条，看哪些是回复主帖的（有些频道回复就存在同一频道里）
                 try:
-                    async for _m in client.iter_messages(src_entity, min_id=src_post_id, max_id=src_post_id + 500):
+                    async for _m in client.iter_messages(src_entity, min_id=thread_post_id, max_id=thread_post_id + 500):
                         _rt = getattr(_m, "reply_to_msg_id", None)
                         if _rt is None:
                             _rh = getattr(_m, "reply_to", None)
                             if _rh is not None:
                                 _rt = getattr(_rh, "reply_to_msg_id", None)
-                        if _rt == src_post_id:
+                        if _rt == thread_post_id:
                             comments.append(_m)
                             if limit and len(comments) >= limit:
                                 break
@@ -672,8 +793,8 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                         # 第五办法：后面紧挨着的、只有图没话题的，当成这个总览的内容
                         # 遇到带 #话题 的就停，那是下一个总览
                         try:
-                            async for _m in client.iter_messages(src_entity, min_id=src_post_id, max_id=src_post_id + 500, reverse=True):
-                                if _m.id == src_post_id:
+                            async for _m in client.iter_messages(src_entity, min_id=thread_post_id, max_id=thread_post_id + 500, reverse=True):
+                                if _m.id in src_group_ids:
                                     continue
                                 _txt = raw_text_of(_m)
                                 if "#" in _txt:
@@ -699,6 +820,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                     comments = []
                     has_comments = False
 
+    # 有评论要搬时目标频道必须绑讨论组：先检查，免得预览帖发出去了才失败
+    if has_comments:
+        await _require_dest_discussion(client, dest_channel)
+
     # 目标频道发新帖（重新下载再上传，不带转发来源）
     # 第 2 种：标题里一个字下面藏着链接、加粗等，用原 entities 原样搬
     # 第 3 种：图片下面的 inline 按钮，只搬 URL 按钮
@@ -706,7 +831,8 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
     src_buttons = extract_buttons(src_group[0])
 
     # --- 有真实评论串也走 5 张预览图模式：新帖是预览帖（总览图 + 评论区图，算上总览图最多 5 张），
-    # 评论区搬全部内容；总览图里没进预览的多余部分，放评论区开头，不会丢 ---
+    # 评论区只搬评论区原本的全部内容，和预览重复的也照搬；
+    # 总览图里没进预览的多余部分，放评论区开头，不会丢 ---
     preview_dest_post = None
     preview_count = 0
     preview_hashes = set()
@@ -745,13 +871,15 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             if not _files:
                 raise ValueError("源帖没有能下载的文件")
             try:
+                # 预览帖的文字取相册第 1 张（标题都在第 1 张上），转的是第 2 张及以后时它自己没文字
+                _preview_cap = raw_text_of(src_group[0]) or raw_text_of(src_post) or None
                 if len(_files) == 1:
                     preview_dest_post = await _send_file(
-                        client, dest_channel, _files[0], caption=raw_text_of(src_post) or None,
+                        client, dest_channel, _files[0], caption=_preview_cap,
                         entities=src_entities, buttons=src_buttons, what="发新帖（预览）")
                 else:
                     r = await _send_file(
-                        client, dest_channel, _files, caption=raw_text_of(src_post) or None,
+                        client, dest_channel, _files, caption=_preview_cap,
                         entities=src_entities, buttons=src_buttons, what="发新帖（预览）")
                     preview_dest_post = r[0] if isinstance(r, list) else r
             finally:
@@ -798,7 +926,7 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             print(f"目标新帖已发（直接搬一组）：{preview_dest_post.id}", flush=True)
             return preview_dest_post.id, 0, 0, 0
         # >10：先发预览帖（前 5 张不一样的图，图不足 5 张全取，没图用第 1 个视频），
-        # 再把全部内容搬进评论区（预览里出现过的图，评论区里不再重复）
+        # 再把后面紧挨着的全部内容搬进评论区（和预览重复的也照搬，评论区就是原本的那些内容）
         _preview_cands = preview_candidates(pool)
         _files = []
         for m in _preview_cands:
@@ -824,7 +952,7 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                     preview_hashes.add(_h)
                 _files.append(p)
         preview_count = len(_files)
-        print(f"相邻内容共 {total_items} 条（>10），预览用 {preview_count} 个（已去重），评论区再搬全部 {total_items} 条", flush=True)
+        print(f"相邻内容共 {total_items} 条（>10），预览用 {preview_count} 个（已去重），评论区再搬全部相邻内容", flush=True)
         if not _files:
             raise ValueError("源帖没有能下载的文件")
         try:
@@ -840,8 +968,7 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
         finally:
             delete_files(_files)
         print(f"预览帖已发：{preview_dest_post.id}", flush=True)
-        # 评论区搬全部内容，包含预览那几张
-        comments = pool
+        # 评论区就是扫出来的相邻内容本身（不含总览），和预览重复的也照搬；不把预览整体再搬一次
     if preview_dest_post is not None:
         dest_post = preview_dest_post
     elif src_post.media:
@@ -907,11 +1034,8 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
         return dest_post.id, 0, 0, 0
 
     await asyncio.sleep(2)
-    dest_disc = await client(GetDiscussionMessageRequest(
-        peer=await client.get_entity(dest_channel), msg_id=dest_post.id))
-    if not dest_disc.messages:
-        raise ValueError("拿不到目标帖的讨论串，请确认目标频道已绑讨论组")
-    print(f"目标讨论串根：{dest_disc.messages[0].id}", flush=True)
+    dest_root = await _dest_discussion_root(client, dest_channel, dest_post.id)
+    print(f"目标讨论串根：{dest_root.id}", flush=True)
 
     # 总览图里没进预览的多余部分，先放评论区开头（不带标题，标题已经在预览帖上了）
     done = 0
@@ -927,6 +1051,14 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             check_disk(tmpdir, min_free_mb, msg_file_size_mb(m))
             p = await client.download_media(m, file=tmpdir)
             if p:
+                _h = file_md5(p)
+                if _h is not None and _h in preview_hashes:
+                    print(f"  评论跳过预览图（消息 {m.id}，内容和预览里那张一样）", flush=True)
+                    try:
+                        Path(p).unlink()
+                    except Exception:
+                        pass
+                    continue
                 _lf_files.append(p)
         if _lf_files:
             for batch in chunks(_lf_files, 10):
@@ -941,18 +1073,32 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             done += 1
             print(f"  总览多余图已放评论区开头（{len(intro_leftover)} 张）", flush=True)
 
-    # 逐组搬进评论区，超 10 张的相册自动拆批，总条数不限
-    groups = group_comments(comments)
-    for gi, group in enumerate(groups, 1):
-        if not any(getattr(m, "media", None) for m in group):
-            # 纯文字评论直接跳过，只搬图片/视频；带媒体的组下面照常搬，配文保留
-            print(f"  [{gi}/{len(groups)}] 跳过纯文字评论", flush=True)
+    # 评论区统一重排：照片先发、每 10 个一组，照片发完另起一组发视频、每 10 个一组；
+    # 动图归视频，其他文件最后单独成组；每组只带组里第一张带文字的标题
+    _media = [m for m in comments if getattr(m, "media", None)]
+    _n_text_only = len(comments) - len(_media)
+    if _n_text_only:
+        print(f"  跳过纯文字评论 {_n_text_only} 条", flush=True)
+    _photos = [m for m in _media if getattr(m, "photo", None)]
+    _videos = [m for m in _media if not getattr(m, "photo", None)
+               and (getattr(m, "video", None) or getattr(m, "gif", None))]
+    _others = [m for m in _media if not getattr(m, "photo", None)
+               and not getattr(m, "video", None) and not getattr(m, "gif", None)]
+    _kinds = [("照片", _photos), ("视频", _videos), ("其他", _others)]
+    _total_chunks = sum((len(v) + 9) // 10 for _, v in _kinds if v)
+    _chunk_no = 0
+    _sent_items = 0
+    _comment_hashes = set()  # 评论区内容去重：同一次搬运里发过同样内容的就跳过（和预览无关）
+    if on_progress:
+        on_progress(f"评论区：共 {len(_media)} 条，正在搬…")
+    for _kind, _items in _kinds:
+        if not _items:
             continue
-        files, caption = [], raw_text_of(group[0]) or None
-        cap_ents = extract_entities(group[0])
-        skipped = 0
-        for m in group:
-            if m.media:
+        for _chunk in chunks(_items, 10):
+            _chunk_no += 1
+            pairs = []
+            skipped = 0
+            for m in _chunk:
                 if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                     print(f"  跳过超大文件：{msg_file_size_mb(m):.0f}MB > {max_file_mb}MB（消息 {m.id}）", flush=True)
                     skipped += 1
@@ -963,36 +1109,54 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 check_disk(tmpdir, min_free_mb, msg_file_size_mb(m))
                 p = await client.download_media(m, file=tmpdir)
                 if p:
-                    files.append(p)
-        if not files:
-            continue
-        for batch_no, batch in enumerate(chunks(files, 10), 1):
-            batch_mb = sum(Path(p).stat().st_size for p in batch if Path(p).exists()) / (1024 * 1024)
-            try:
-                if batch_mb > max_cache_mb and len(batch) > 1:
-                    cap = caption
-                    cap_e = cap_ents
-                    for single in batch:
+                    _h = file_md5(p)
+                    if _h is not None and _h in _comment_hashes:
+                        print(f"  评论跳过重复内容（消息 {m.id}，和前面发过的一样）", flush=True)
+                        try:
+                            Path(p).unlink()
+                        except Exception:
+                            pass
+                        continue
+                    if _h is not None:
+                        _comment_hashes.add(_h)
+                    pairs.append((m, p))
+            if not pairs:
+                continue
+            files = [p for _, p in pairs]
+            # 标题：这组里第一张留下来且带文字的，配文保留
+            _cap_m = next((m for m, _ in pairs if (raw_text_of(m) or "").strip()), None)
+            caption = raw_text_of(_cap_m) if _cap_m else None
+            cap_ents = extract_entities(_cap_m) if _cap_m else None
+            for batch_no, batch in enumerate(chunks(files, 10), 1):
+                batch_mb = sum(Path(p).stat().st_size for p in batch if Path(p).exists()) / (1024 * 1024)
+                try:
+                    if batch_mb > max_cache_mb and len(batch) > 1:
+                        cap = caption
+                        cap_e = cap_ents
+                        for single in batch:
+                            await _send_file(
+                                client, dest_channel, single, caption=cap,
+                                entities=cap_e, comment_to=dest_post.id,
+                                what=f"媒体评论 {_kind} 单张")
+                            cap = None
+                            cap_e = None
+                            delete_files([single])
+                            await asyncio.sleep(1)
+                    else:
                         await _send_file(
-                            client, dest_channel, single, caption=cap,
-                            entities=cap_e, comment_to=dest_post.id,
-                            what=f"媒体评论 {gi} 单张")
-                        cap = None
-                        cap_e = None
-                        delete_files([single])
-                        await asyncio.sleep(1)
-                else:
-                    await _send_file(
-                        client, dest_channel, batch,
-                        caption=caption if batch_no == 1 else None,
-                        entities=cap_ents if batch_no == 1 else None,
-                        comment_to=dest_post.id,
-                        what=f"媒体评论 {gi} 第 {batch_no} 批")
-            finally:
-                delete_files(batch)
-            print(f"  [{gi}/{len(groups)}] 媒体评论已发（{len(batch)} 张）", flush=True)
-            await asyncio.sleep(1)
-        done += 1
+                            client, dest_channel, batch,
+                            caption=caption if batch_no == 1 else None,
+                            entities=cap_ents if batch_no == 1 else None,
+                            comment_to=dest_post.id,
+                            what=f"媒体评论 {_kind} 第 {batch_no} 批")
+                finally:
+                    delete_files(batch)
+                print(f"  [{_kind} {_chunk_no}/{_total_chunks}] 媒体评论已发（{len(batch)} 张）", flush=True)
+                await asyncio.sleep(1)
+            _sent_items += len(files)
+            if on_progress:
+                on_progress(f"评论区：第 {_chunk_no}/{_total_chunks} 组，已发 {_sent_items}/{len(_media)} 条")
+            done += 1
     return dest_post.id, len(comments), done, preview_count
 
 
@@ -1079,6 +1243,7 @@ async def main():
     dest_holder = {"channel": dest_channel}
 
     client = TelegramClient(args.session, args.api_id, args.api_hash)
+    _install_video_thumb_hook(client)  # 发视频时自动补封面和真实时长/宽高（需服务器装 ffmpeg）
     await client.connect()
     if not await client.is_user_authorized():
         # 手动发码，强制走应用内消息（777000），不走短信
@@ -1121,14 +1286,30 @@ async def main():
     recent = {}  # (频道, 帖ID) -> 时间戳，去重：同一条 5 分钟内只搬一次
     recent_groups = {}  # (频道, grouped_id) -> 时间戳，去重：同一套相册 5 分钟内只搬一次
     cancel_event = asyncio.Event()  # /cancel 发出后置位，正在搬的任务在下一个检查点 / 下载上传中中断
-    job_state = {"running": False, "desc": ""}  # 当前正在搬的任务，供 /cancel 判断
+    job_state = {"running": False, "desc": "", "progress": ""}  # 当前正在搬的任务，供 /cancel 和 /进度 判断
+
+    def _progress_text():
+        """给 /进度 和菜单“进度”按钮用的同一句进度。"""
+        if not job_state.get("running"):
+            return "现在没有在搬的。"
+        _p = job_state.get("progress") or "刚开始，还没有进度。"
+        return f"正在搬：{job_state.get('desc', '')}\n{_p}"
 
     async def worker():
         while True:
             event, src_ref, src_post_id = await queue.get()
             tmpdir = Path(tempfile.mkdtemp(prefix="copy_listener_"))
             job_state["running"] = True
-            job_state["desc"] = f"{src_ref}/{src_post_id}"
+            if src_ref == "direct_batch":
+                # src_post_id 是 (items, mode)，直接拼会把一整串对象地址打出来：只写个数
+                try:
+                    _n = len(src_post_id[0]) if isinstance(src_post_id, tuple) else len(src_post_id)
+                except Exception:
+                    _n = 0
+                job_state["desc"] = f"无来源批量 {_n} 个"
+            else:
+                job_state["desc"] = f"{src_ref}/{src_post_id}"
+            job_state["progress"] = "刚开始，正在搬帖子本身…"
             try:
                 dest_now = dest_holder["channel"]
                 if not dest_now:
@@ -1147,7 +1328,7 @@ async def main():
                 except Exception:
                     _dest_name = str(dest_now)
                 # 无来源批量搬：src_post_id 是一批 (event, message)，
-                # ≤10 直接搬成一组，>10 先发预览帖（前 5 张图），评论区再搬全部
+                # ≤10 直接搬成一组，>10 先发预览帖（前 5 张图），评论区再搬全部内容
                 if src_ref == "direct_batch":
                     # src_post_id 是 (items, mode)，mode: normal=直接搬，preview=预览+评论，auto=≤10直接、>10预览
                     if isinstance(src_post_id, tuple) and len(src_post_id) == 2:
@@ -1176,6 +1357,7 @@ async def main():
                         await event.reply(f"收到，开始搬\n搬到：{_dest_name}\n批量：{total} 个\n方式：正常转发")
                         dest_id = None
                         _posts = 0
+                        _total_groups = (total + 9) // 10
                         for _chunk in chunks(_msgs, 10):
                             if cancel_event.is_set():
                                 raise CancelledJob("已取消")
@@ -1208,13 +1390,14 @@ async def main():
                                 if dest_id is None:
                                     dest_id = sent.id if hasattr(sent, "id") else sent[0].id
                                 _posts += 1
+                                job_state["progress"] = f"正常转发：第 {_posts}/{_total_groups} 组（共 {total} 个）"
                             finally:
                                 delete_files(_paths)
                             await asyncio.sleep(1)
                         if dest_id is None:
                             await event.reply("搬失败了：这些文件下载不了。")
                             continue
-                        await event.reply(f"搬完了\n搬到：{_dest_name}\n批量：{total} 个\n分组：{_posts} 组\n评论区：无")
+                        await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_id}）\n批量：{total} 个\n分组：{_posts} 组\n评论区：无")
                         continue
                     # 预览+评论：先发预览帖（前 5 张不一样的图），再把剩下的搬进评论区（选 2 时不管几个都走这里）
                     _preview_cands = preview_candidates(_msgs)
@@ -1244,11 +1427,13 @@ async def main():
                                 _preview_hashes.add(_h)
                             _files.append(_p)
                     preview = _files
-                    print(f"无来源批量共 {total} 个，预览用 {len(preview)} 个（已去重），评论区再搬全部 {total} 条", flush=True)
+                    print(f"无来源批量共 {total} 个，预览用 {len(preview)} 个（已去重），评论区再搬全部内容", flush=True)
                     await event.reply(f"收到，开始搬\n搬到：{_dest_name}\n批量：{total} 个\n预览：{len(preview)} 个")
                     if not _files:
                         await event.reply("搬失败了：预览文件下载不了。")
                         continue
+                    # 预览+评论要把内容放进目标帖的讨论串：先检查频道绑没绑讨论组，免得预览帖发出去了才失败
+                    await _require_dest_discussion(client, dest_now)
                     try:
                         if len(_files) == 1:
                             dest_post = await _send_file(
@@ -1263,13 +1448,11 @@ async def main():
                         delete_files(_files)
                     print(f"预览帖已发：{dest_post.id}", flush=True)
                     await asyncio.sleep(2)
-                    dest_disc = await client(GetDiscussionMessageRequest(
-                        peer=await client.get_entity(dest_now), msg_id=dest_post.id))
-                    if not dest_disc.messages:
-                        raise ValueError("拿不到目标帖的讨论串，请确认目标频道已绑讨论组")
-                    print(f"目标讨论串根：{dest_disc.messages[0].id}", flush=True)
+                    dest_root = await _dest_discussion_root(client, dest_now, dest_post.id)
+                    print(f"目标讨论串根：{dest_root.id}", flush=True)
                     groups = group_comments(_msgs)
                     done = 0
+                    comment_sent = 0
                     for gi, group in enumerate(groups, 1):
                         if cancel_event.is_set():
                             raise CancelledJob("已取消")
@@ -1316,8 +1499,10 @@ async def main():
                                 delete_files(batch)
                             print(f"  [{gi}/{len(groups)}] 媒体评论已发（{len(batch)} 张）", flush=True)
                             await asyncio.sleep(1)
+                        comment_sent += len(files)
                         done += 1
-                    await event.reply(f"搬完了\n搬到：{_dest_name}\n批量：{total} 个\n预览：{len(preview)} 个\n评论区：{done} 组（共 {total} 条）")
+                        job_state["progress"] = f"评论区：第 {done}/{len(groups)} 组，共 {comment_sent}/{total} 条"
+                    await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_post.id}）\n批量：{total} 个\n预览：{len(preview)} 个\n评论区：{done} 组（共 {comment_sent} 条）")
                     continue
                 # 无来源直接搬：Bot 收到的文件本身，没有原频道，不知道评论串，只能搬本身
                 if src_ref == "direct":
@@ -1372,7 +1557,7 @@ async def main():
                             client, dest_now, _paths, caption=_cap or None,
                             entities=_entities, buttons=_buttons, what="发新帖")
                     dest_id = sent.id if hasattr(sent, "id") else sent[0].id
-                    await event.reply(f"搬完了\n搬到：{_dest_name}\n批量：{len(_msgs)} 个\n评论区：无")
+                    await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_id}）\n批量：{len(_msgs)} 个\n评论区：无")
                     continue
                 # 相册去重：转相册时每张图会单独来一条，帖子 ID 不同但 grouped_id 相同，
                 # 只搬第一条，后面同套图的直接跳过（5 分钟内有效）
@@ -1396,13 +1581,14 @@ async def main():
                     max_file_mb=settings_holder["max_file_mb"], max_cache_mb=settings_holder["max_cache_mb"],
                     min_free_mb=settings_holder["min_free_mb"],
                     traffic_file=args.traffic_file, traffic_limit_gb=settings_holder["traffic_limit_gb"],
-                    traffic_mode=settings_holder["traffic_mode"], traffic_state=traffic_state), cancel_event)
+                    traffic_mode=settings_holder["traffic_mode"], traffic_state=traffic_state,
+                    on_progress=lambda t: job_state.update(progress=t)), cancel_event)
                 if total == 0:
-                    await event.reply(f"搬完了\n搬到：{_dest_name}\n评论区：无")
+                    await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_id}）\n评论区：无")
                 elif preview_count:
-                    await event.reply(f"搬完了\n搬到：{_dest_name}\n预览：{preview_count} 个\n源评论：{total} 条\n评论区：{done} 组")
+                    await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_id}）\n预览：{preview_count} 个\n源评论：{total} 条\n评论区：{done} 组")
                 else:
-                    await event.reply(f"搬完了\n搬到：{_dest_name}\n源评论：{total} 条\n评论区：{done} 组")
+                    await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_id}）\n源评论：{total} 条\n评论区：{done} 组")
             except CancelledJob:
                 print(f"搬运已取消 {src_ref}/{src_post_id}", flush=True)
                 try:
@@ -1418,6 +1604,7 @@ async def main():
             finally:
                 job_state["running"] = False
                 job_state["desc"] = ""
+                job_state["progress"] = ""
                 if cancel_event.is_set():
                     cancel_event.clear()
                 shutil.rmtree(tmpdir, ignore_errors=True)
@@ -1606,16 +1793,14 @@ async def main():
         """Bot 菜单：/start 后显示，点按钮设置，不用记命令。"""
         b = settings_holder.get("bound_channels", []) or []
         rows = []
-        # 绑定频道切换：每个已绑定频道一个按钮，点一下就切过去
-        for c in b[:8]:
-            rows.append([Button.inline(f"📺 {c.get('title') or c.get('id')}", f"dest:{c.get('id')}".encode()[:64])])
+        # 绑定频道切换：每行两个，点一下就切过去
+        for _i in range(0, min(len(b), 8), 2):
+            _pair = b[_i:_i + 2]
+            rows.append([Button.inline(f"📺 {c.get('title') or c.get('id')}", f"dest:{c.get('id')}".encode()[:64]) for c in _pair])
         rows.append([Button.inline("➕ 绑定新频道", b"bind_new"), Button.inline("🗑️ 删除绑定", b"del_bind")])
-        rows.append([Button.inline("📊 流量", b"menu_traffic"), Button.inline("📅 今日", b"menu_today")])
-        rows.append([Button.inline("⚙️ 流量限额", b"menu_limit"), Button.inline("🔄 清零日", b"menu_day")])
-        rows.append([Button.inline("📁 单文件上限", b"menu_maxfile"), Button.inline("🗂️ 缓存上限", b"menu_maxcache")])
-        rows.append([Button.inline("💾 磁盘预留", b"menu_minfree"), Button.inline("⏰ 日报时间", b"menu_hour")])
-        rows.append([Button.inline("🔀 流量计费", b"menu_mode"), Button.inline("❓ 帮助", b"menu_help")])
-        rows.append([Button.inline("❌ 取消搬运", b"menu_cancel")])
+        rows.append([Button.inline("📊 流量相关", b"menu_traffic_sub"), Button.inline("⚙️ 设置", b"menu_settings")])
+        rows.append([Button.inline("❓ 帮助", b"menu_help"), Button.inline("❌ 取消搬运", b"menu_cancel")])
+        rows.append([Button.inline("📈 进度", b"menu_progress")])
         _d_raw = dest_holder["channel"]
         _d = "还没设"
         if _d_raw:
@@ -1644,6 +1829,10 @@ async def main():
         # 中途取消：/cancel 或 /取消，正在搬的停下来，排队的清掉
         if text in ("/cancel", "/取消", "/stop", "取消"):
             await event.reply(await request_cancel())
+            return
+        # 查进度：/进度，正在搬就回组数和条数，没在搬就说一声
+        if text in ("/进度", "/progress"):
+            await event.reply(_progress_text())
             return
         # 无来源批量等选 1 / 2：正在等点选项时，不用回数字，点上面两个按钮就行
         if direct_state.get("asking") and not event.message.media and text:
@@ -1916,7 +2105,7 @@ async def main():
                 "· 也可以转发给 Bot（给了 --bot-token 时）：转发到 Bot 会带来源，第三方转发到收藏夹不带来源时用这个\n"
                 "· 发 /start 打开菜单，点按钮切换频道或改设置\n"
                 "· /set_dest @新频道：设 / 换目标频道\n"
-                "· /bind @频道：绑定频道（最多 5 个），/bound 看已绑定的，/unbind @频道 解绑\n"
+                "· /bind @频道：绑定频道（最多 8 个），/bound 看已绑定的，/unbind @频道 解绑\n"
                 "· /dest：看当前目标频道\n"
                 "· /cache：看缓存限制（单文件/一批/剩余磁盘）\n"
                 "· /traffic：看本账期流量已用 / 还剩多少\n"
@@ -1930,6 +2119,7 @@ async def main():
                 "· /set_report_hour 8：改日报时间，0 = 不推\n"
                 f"· 每天早上 {settings_holder['daily_report_hour']} 点自动推昨日流量统计\n"
                 "· /cancel：取消正在搬的 + 清掉排队的，菜单里也有“取消搬运”按钮\n"
+                "· /进度：看正在搬的进行到哪了，菜单里也有“进度”按钮\n"
                 f"· 当前目标频道：{_d}\n"
                 f"· {bound_list_text()}")
             return
@@ -2061,8 +2251,10 @@ async def main():
             target = data[5:]
             dest_holder["channel"] = parse_dest(target)
             save_dest_to_file(dest_holder["channel"])
+            _t_name = next((c.get("title") for c in (settings_holder.get("bound_channels", []) or [])
+                            if str(c.get("id")) == str(target)), None) or str(target)
             await event.answer("已切换")
-            await event.edit(f"已换目标频道：{target}，之后转发的都搬到这里。")
+            await event.edit(f"已换目标频道：{_t_name}，之后转发的都搬到这里。")
             return
         if data == "bind_new":
             pending_input["type"] = "bind"
@@ -2092,6 +2284,31 @@ async def main():
             persist_settings()
             await event.answer("已删除")
             await event.edit(f"已删除绑定：{target}\n{bound_list_text()}")
+            return
+        if data == "menu_traffic_sub":
+            await event.answer()
+            _d_raw = dest_holder["channel"]
+            _d = next((c.get("title") for c in (settings_holder.get("bound_channels", []) or [])
+                       if str(c.get("id")) == str(_d_raw)), None) or (str(_d_raw) if _d_raw else "还没设")
+            rows = [
+                [Button.inline("📊 流量", b"menu_traffic"), Button.inline("📅 今日", b"menu_today")],
+                [Button.inline("⚙️ 流量限额", b"menu_limit"), Button.inline("🔄 清零日", b"menu_day")],
+                [Button.inline("↩️ 返回菜单", b"menu_back")],
+            ]
+            await event.respond(f"流量相关（当前目标：{_d}）\n点下面按钮查看或改设置。", buttons=rows)
+            return
+        if data == "menu_settings":
+            await event.answer()
+            _d_raw = dest_holder["channel"]
+            _d = next((c.get("title") for c in (settings_holder.get("bound_channels", []) or [])
+                       if str(c.get("id")) == str(_d_raw)), None) or (str(_d_raw) if _d_raw else "还没设")
+            rows = [
+                [Button.inline("📁 单文件上限", b"menu_maxfile"), Button.inline("🗂️ 缓存上限", b"menu_maxcache")],
+                [Button.inline("💾 磁盘预留", b"menu_minfree"), Button.inline("⏰ 日报时间", b"menu_hour")],
+                [Button.inline("🔀 流量计费", b"menu_mode")],
+                [Button.inline("↩️ 返回菜单", b"menu_back")],
+            ]
+            await event.respond(f"设置（当前目标：{_d}）\n点下面按钮改设置，改完重启也记得住。", buttons=rows)
             return
         if data == "menu_back":
             await event.answer()
@@ -2144,6 +2361,10 @@ async def main():
             pending_input["type"] = "traffic_mode"
             await event.answer()
             await event.respond(f"发 both（双向 x2）或 out（只算出站 x1）过来。当前是 {settings_holder['traffic_mode']}。")
+            return
+        if data == "menu_progress":
+            await event.answer()
+            await event.respond(_progress_text())
             return
         if data == "menu_cancel":
             await event.answer()
