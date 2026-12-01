@@ -811,14 +811,16 @@ async def _dest_discussion_root(client, dest_channel, dest_post_id):
 async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                    max_file_mb=10240, max_cache_mb=10240, min_free_mb=500,
                    traffic_file="traffic.json", traffic_limit_gb=6000, traffic_mode="both",
-                   traffic_state=None, on_progress=None, on_scanned=None, single_only=False):
+                   traffic_state=None, on_progress=None, on_scanned=None, single_only=False,
+                   only_ids=None):
     """搬一条帖子 + 它的评论串（如果有）。
     返回 (新帖ID, 源评论条数, 已搬组数, 预览数, 失败数)。
     失败数是 [图片, 视频, 其他]，只算下载不了、超上限被跳过的；
     评论区去重跳过的重复内容不算失败。
     扫完（帖子本身 + 评论区都找齐）后调 on_scanned(计划数)，计划数也是 [图片, 视频, 其他]。
     源帖没有评论串时也照样搬帖子本身，返回 (新帖ID, 0, 0, 0, 失败数)。
-    single_only=True 时只搬转发的这一个，不展开相册，也不读评论区。"""
+    single_only=True 时只搬转发的这一个，不展开相册，也不读评论区。
+    only_ids=[...] 时只搬这些 ID（转发了相册其中几张时），不展开相册，也不读评论区。"""
     if traffic_state is None:
         traffic_state = load_traffic_state(traffic_file)
     src_entity = await client.get_entity(src_ref)
@@ -826,10 +828,24 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
     if not src_post:
         raise ValueError(f"找不到源帖 {src_post_id}")
 
-    # --- 源帖本身可能是相册（多图一组）：把同 grouped_id 的都找出来一起搬 ---
-    src_group = [src_post]
+    # --- 只搬指定的几张（转发了相册其中一部分时） ---
+    if only_ids:
+        _only = []
+        for _oid in only_ids:
+            _m = await client.get_messages(src_entity, ids=_oid)
+            if _m:
+                _only.append(_m)
+        if _only:
+            src_group = sorted(_only, key=lambda x: x.id)
+            print(f"只搬转发的 {len(src_group)} 张，不展开相册，不读评论区", flush=True)
+            single_only = True
+        else:
+            src_group = [src_post]
+    else:
+        # --- 源帖本身可能是相册（多图一组）：把同 grouped_id 的都找出来一起搬 ---
+        src_group = [src_post]
     src_gid = getattr(src_post, "grouped_id", None)
-    if src_gid and not single_only:
+    if src_gid and not single_only and not only_ids:
         try:
             async for m in client.iter_messages(src_entity, min_id=src_post_id - 10,
                                                max_id=src_post_id + 10):
@@ -840,7 +856,7 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             src_group = [src_post]
     if len(src_group) > 1:
         print(f"源帖是相册，共 {len(src_group)} 张，一起搬", flush=True)
-    if single_only:
+    if single_only and not only_ids:
         print("只搬勾选的这一个，不展开相册，不读评论区", flush=True)
     # 相册的评论串挂在第 1 张上：转的是第 2 张及以后时，也要按第 1 张的编号去找评论串
     # （只按触发的那张找会报无效，讨论组里那张的根消息下也没有回复）
@@ -866,6 +882,29 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                         break
                 comments.reverse()
                 print(f"源评论共 {len(comments)} 条", flush=True)
+                # 讨论串是空的（0 条回复）：再试试后面紧挨着的内容，
+                # 有些频道用 #话题 分组，总览帖后面跟着的图就是这套的内容
+                if not comments:
+                    try:
+                        async for _m in client.iter_messages(src_entity, min_id=thread_post_id, max_id=thread_post_id + 500, reverse=True):
+                            if _m.id in src_group_ids:
+                                continue
+                            _txt = raw_text_of(_m)
+                            if "#" in _txt:
+                                break
+                            if _m.media:
+                                comments.append(_m)
+                                if limit and len(comments) >= limit:
+                                    break
+                        if comments:
+                            adjacent_scan = True
+                            print(f"讨论串是空的，扫后面紧挨着拿到源内容共 {len(comments)} 条", flush=True)
+                        else:
+                            print("讨论串是空的，后面也没有紧挨着的内容，只搬帖子本身", flush=True)
+                            has_comments = False
+                    except Exception as _e5:
+                        print(f"扫后面紧挨着失败（{_e5}），只搬帖子本身", flush=True)
+                        has_comments = False
             else:
                 print("源帖没有评论串，只搬帖子本身", flush=True)
         except Exception as e:
@@ -1525,7 +1564,11 @@ async def main():
 
     async def worker():
         while True:
-            event, src_ref, src_post_id, _jid = await queue.get()
+            _item = await queue.get()
+            event, src_ref, src_post_id, _jid = _item[0], _item[1], _item[2], _item[3]
+            # 第 5 个是“是不是转发来的”，第 6 个是“只搬这几个 ID”（转发了相册其中几张时）
+            _is_forward = _item[4] if len(_item) > 4 else True
+            _only_ids = _item[5] if len(_item) > 5 else None
             tmpdir = Path(tempfile.mkdtemp(prefix="copy_listener_"))
             job_state["running"] = True
             job_state["job_id"] = _jid
@@ -1824,59 +1867,17 @@ async def main():
                 if _gid is None:
                     print(f"  警告：查不到 {src_ref}/{src_post_id} 的 grouped_id，相册去重跳过（可能重复搬）", flush=True)
                 _gkey = (str(src_ref), _gid) if _gid else None
-                if _gkey:
+                # 只搬其中几张时不按整套去重（转的是不同的几张，不算重复）；整套才按 grouped_id 去重
+                if _gkey and not _only_ids:
                     _now = time.time()
                     if _gkey in recent_groups and _now - recent_groups[_gkey] < 300:
                         await event.reply("这套相册 5 分钟内已经搬过，跳过。")
                         continue
                 if cancel_event.is_set():
                     raise CancelledJob("已取消")
-                # 相册选择：源帖是相册（多张）时，先问搬整套还是只搬勾选的
-                _single_only = False
-                if _gid:
-                    try:
-                        _album_n = 0
-                        async for _m in client.iter_messages(src_ref, min_id=src_post_id - 10,
-                                                            max_id=src_post_id + 10):
-                            if getattr(_m, "grouped_id", None) == _gid and getattr(_m, "media", None):
-                                _album_n += 1
-                        if _album_n > 1:
-                            album_state["asking"] = True
-                            album_state["choice"] = None
-                            album_state["asked_at"] = time.time()
-                            _opt_buttons = [[Button.inline("搬整套", b"album:all"),
-                                             Button.inline("搬勾选的", b"album:single")]]
-                            _opt_text = (f"这是一套相册，共 {_album_n} 个\n"
-                                         f"搬整套，还是只搬你选的这一个？\n"
-                                         f"30 秒不点默认搬整套。")
-                            try:
-                                album_state["options_msg"] = await event.reply(_opt_text, buttons=_opt_buttons)
-                            except Exception:
-                                album_state["options_msg"] = None
-                            while True:
-                                await asyncio.sleep(0.5)
-                                if album_state["choice"] is not None:
-                                    break
-                                if time.time() - album_state["asked_at"] > 30:
-                                    break
-                            album_state["asking"] = False
-                            _choice = album_state["choice"] or "all"
-                            album_state["choice"] = None
-                            if album_state["options_msg"] is not None:
-                                try:
-                                    await album_state["options_msg"].edit(
-                                        f"已选：{'搬整套' if _choice == 'all' else '只搬勾选的'}，开始搬……")
-                                except Exception:
-                                    pass
-                                album_state["options_msg"] = None
-                            if _choice == "single":
-                                _single_only = True
-                    except Exception as _e:
-                        print(f"相册选择失败（{_e}），按整套搬", flush=True)
-                        album_state["asking"] = False
-                        album_state["choice"] = None
-                        album_state["options_msg"] = None
-                        _single_only = False
+                # 只搬转发的几张时（_only_ids 不为空）：不展开相册、不读评论区；
+                # 整套或单帖时 _only_ids 为空，走正常逻辑
+                _single_only = bool(_only_ids)
                 await event.reply(f"收到，开始搬\n搬到：{_dest_name}")
                 async def _on_scanned(_planned):
                     await event.reply(f"扫完了\n本次搬运：{_counts_text(_planned)}",
@@ -1889,7 +1890,7 @@ async def main():
                     traffic_file=args.traffic_file, traffic_limit_gb=settings_holder["traffic_limit_gb"],
                     traffic_mode=settings_holder["traffic_mode"], traffic_state=traffic_state,
                     on_progress=lambda t: job_state.update(progress=t),
-                    on_scanned=_on_scanned, single_only=_single_only), cancel_event)
+                    on_scanned=_on_scanned, single_only=_single_only, only_ids=_only_ids), cancel_event)
                 if total == 0:
                     await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_id}）\n评论区：无")
                 elif preview_count:
@@ -1898,8 +1899,9 @@ async def main():
                     await event.reply(f"搬完了\n搬到：{_dest_name}（{dest_id}）\n源评论：{total} 条\n评论区：{done} 组")
                 if any(_failed):
                     await event.reply(f"失败：{_counts_text(_failed)}")
-                # 搬完了才记时间：下一条同套相册来检查时，300 秒从这里算
-                if _gkey:
+                # 搬完了才记时间：下一条同套相册来检查时，300 秒从这里算；
+                # 只搬其中几张时不记（不影响整套去重）
+                if _gkey and not _only_ids:
                     recent_groups[_gkey] = time.time()
             except CancelledJob:
                 print(f"搬运已取消 {src_ref}/{src_post_id}", flush=True)
@@ -1970,9 +1972,50 @@ async def main():
     direct_state = {"items": [], "task": None, "asking": False,
                     "choice": None, "options_msg": None, "last_arrival": 0.0, "asked_at": 0.0}
 
-    # --- 相册选择：转发相册里的一张时，问搬整套还是只搬勾选的 ---
-    # 30 秒不点默认搬整套，跟以前一样。只搬勾选的 = 只要转发的这一个，不带评论区。
-    album_state = {"asking": False, "choice": None, "options_msg": None, "asked_at": 0.0}
+    # --- 转发相册缓冲：转相册时 Telegram 一张一张发过来，等 2 秒收齐再判断 ---
+    # 收齐的数量 = 相册总数 → 转的是整套，直接搬整套（带评论区），不问；
+    # 收齐的数量 < 相册总数 → 只转了其中几张，只搬转发的这几张，不带评论区，也不问。
+    forward_buffer = {}  # grouped_id -> {"items": [(event, src_ref, src_post_id)], "last_arrival": float, "task": Task|None}
+
+    async def flush_forward_buffer(gid):
+        """等 2 秒没新转发后，把同一 grouped_id 收齐的转发拿去入队。"""
+        try:
+            while True:
+                await asyncio.sleep(0.5)
+                _buf = forward_buffer.get(gid)
+                if not _buf or not _buf["items"]:
+                    return
+                if time.time() - _buf["last_arrival"] >= 2.0:
+                    break
+            _buf = forward_buffer.pop(gid, None)
+            if not _buf or not _buf["items"]:
+                return
+            _items = _buf["items"]
+            _first_event, _src_ref, _first_id = _items[0]
+            # 数一下这套相册一共几张
+            _album_n = 0
+            try:
+                async for _m in client.iter_messages(_src_ref, min_id=_first_id - 10,
+                                                    max_id=_first_id + 10):
+                    if getattr(_m, "grouped_id", None) == gid and getattr(_m, "media", None):
+                        _album_n += 1
+            except Exception:
+                _album_n = 0
+            _got = len({i[2] for i in _items})
+            if _album_n and _got >= _album_n:
+                print(f"转发相册收齐 {_got}/{_album_n} 张，是整套，直接搬整套", flush=True)
+                job_seq["n"] += 1
+                await queue.put((_first_event, _src_ref, _first_id, job_seq["n"], True, None))
+            else:
+                _ids = sorted({i[2] for i in _items})
+                print(f"转发相册只收齐 {_got} 张（相册共 {_album_n} 张），只搬转发的这几张", flush=True)
+                job_seq["n"] += 1
+                await queue.put((_first_event, _src_ref, _first_id, job_seq["n"], True, _ids))
+            print(f"已入队：{_src_ref} / {_first_id}，队列 {queue.qsize()} 条", flush=True)
+        finally:
+            _b = forward_buffer.get(gid)
+            if _b:
+                _b["task"] = None
 
     async def enqueue_direct_batch(items, mode="auto"):
         if not items:
@@ -2518,6 +2561,7 @@ async def main():
                 f"当前磁盘剩余约 {free:.0f}MB。发完一批立即删，不会一直占着。")
             return
         src_ref = src_post_id = None
+        _is_forward = False
         # 1) 转发的频道帖子：从转发信息里拿原频道 + 原帖 ID
         fwd = event.message.fwd_from
         if fwd and isinstance(getattr(fwd, "from_id", None), PeerChannel) and getattr(fwd, "channel_post", None):
@@ -2525,9 +2569,11 @@ async def main():
             # PeerChannel 的 channel_id 是不带 -100 的数字，转成 -100... 形式
             src_ref = int("-100" + str(src_ref))
             src_post_id = fwd.channel_post
+            _is_forward = True
         # 2) 直接发的链接
         if src_ref is None and event.message.text:
             src_ref, src_post_id = parse_link(event.message.text)
+            _is_forward = False
         if src_ref is None or not src_post_id:
             # 3) 没来源的直接转发：第三方把来源去掉了，但图片/视频本身还在 Bot 里，
             # 直接把 Bot 收到的这个文件本身搬到目标频道，不用知道原频道。
@@ -2547,8 +2593,29 @@ async def main():
             await event.reply("这条 5 分钟内已经搬过/正在搬，跳过。")
             return
         recent[key] = now
+        # 转发来的相册：先收进缓冲等 2 秒收齐，数够整套就搬整套，不够就只搬转发的几张；
+        # 不是相册、或链接来的，直接入队
+        # 注意：转发过来的消息本身不带 grouped_id（Telegram 转发时丢了分组信息），
+        # 必须去原频道查源帖才能拿到 grouped_id
+        _fwd_gid = None
+        if _is_forward:
+            try:
+                _src_msg = await client.get_messages(src_ref, ids=src_post_id)
+                _fwd_gid = getattr(_src_msg, "grouped_id", None) if _src_msg else None
+            except Exception:
+                _fwd_gid = None
+        if _fwd_gid:
+            _buf = forward_buffer.get(_fwd_gid)
+            if _buf is None:
+                _buf = forward_buffer[_fwd_gid] = {"items": [], "last_arrival": now, "task": None}
+            if all(i[2] != src_post_id for i in _buf["items"]):
+                _buf["items"].append((event, src_ref, src_post_id))
+            _buf["last_arrival"] = now
+            if _buf["task"] is None or _buf["task"].done():
+                _buf["task"] = asyncio.create_task(flush_forward_buffer(_fwd_gid))
+            return
         job_seq["n"] += 1
-        await queue.put((event, src_ref, src_post_id, job_seq["n"]))
+        await queue.put((event, src_ref, src_post_id, job_seq["n"], _is_forward, None))
         print(f"已入队：{src_ref} / {src_post_id}，队列 {queue.qsize()} 条", flush=True)
 
     async def handle_callback(event):
@@ -2557,15 +2624,6 @@ async def main():
             await event.answer("不是你的 Bot。")
             return
         data = (event.data or b"").decode(errors="ignore")
-        # 相册选择：搬整套 / 只搬勾选的
-        if data in ("album:all", "album:single"):
-            if not album_state.get("asking"):
-                await event.answer("这套已经处理过了。")
-                return
-            _choice = "all" if data.endswith("all") else "single"
-            album_state["choice"] = _choice
-            await event.answer("已选搬整套" if _choice == "all" else "已选只搬勾选的")
-            return
         # 无来源批量选项：1 正常转发 / 2 预览+评论
         if data in ("direct_opt:normal", "direct_opt:preview"):
             if not direct_state.get("asking"):
