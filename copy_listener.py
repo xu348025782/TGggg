@@ -389,8 +389,71 @@ PARALLEL_MIN_MB = 5
 _parallel_upload_attrs = {}
 
 
-async def _dl_media(dl_client, msg, file):
-    """下载一条消息的媒体。文件 >= 5MB 时用 4 个连接并行下（快 2-4 倍），
+def _file_fp(msg):
+    """文件的指纹：同一文件不管谁传、传几次，Telegram 给的 id 都一样，
+    不用下载就能比对去重。照片用 photo id，视频/文件用 document id；
+    同一张图不同尺寸是同一个 photo id，也能认出来。"""
+    try:
+        _p = getattr(msg, "photo", None)
+        if _p is not None and getattr(_p, "id", None):
+            return ("photo", _p.id)
+    except Exception:
+        pass
+    try:
+        _d = getattr(msg, "document", None)
+        if _d is not None and getattr(_d, "id", None):
+            return ("doc", _d.id)
+    except Exception:
+        pass
+    return None
+
+
+_MIME_EXT = {
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "video/webm": ".webm",
+    "video/x-msvideo": ".avi",
+    "video/x-ms-wmv": ".wmv",
+    "video/3gpp": ".3gp",
+    "video/mp2t": ".ts",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "image/heic": ".heic",
+    "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "audio/x-wav": ".wav",
+    "audio/flac": ".flac",
+    "audio/opus": ".opus",
+}
+
+
+def _dl_name(msg):
+    """下载用的文件名：优先用源文件名；没有就用 file_{id}；
+    没有后缀时按 mime_type 补一个（视频补 .mp4 等）。
+    没有后缀时 Telegram 靠后缀认不出是视频，会当成通用文件发，
+    封面和可播属性也加不上，所以这里必须补上。"""
+    f = getattr(msg, "file", None)
+    _name = getattr(f, "name", None) or f"file_{msg.id}"
+    if "." in Path(_name).name:
+        return _name
+    _mime = (getattr(f, "mime_type", "") or "").lower()
+    _ext = _MIME_EXT.get(_mime)
+    if _ext is None and _mime.startswith("video/"):
+        _ext = ".mp4"
+    if _ext is None and _mime.startswith("image/"):
+        _ext = ".jpg"
+    if _ext is None and _mime.startswith("audio/"):
+        _ext = ".mp3"
+    return _name + (_ext or "")
+
+
+async def _dl_once(dl_client, msg, file):
+    """下载一条消息的媒体（一次）。文件 >= 5MB 时用 4 个连接并行下（快 2-4 倍），
     小文件走 Telethon 默认的单连接下载。`file` 的用法和 download_media 一样，
     可以是目录（按原文件名存）或具体路径。返回下载到的文件路径，没有媒体返回 None。"""
     import os
@@ -404,7 +467,7 @@ async def _dl_media(dl_client, msg, file):
     except (TypeError, ValueError):
         _is_dir = False
     if _is_dir:
-        _fname = getattr(getattr(msg, "file", None), "name", None) or f"file_{msg.id}"
+        _fname = _dl_name(msg)
         _out = os.path.join(str(file), _fname)
     else:
         _out = str(file)
@@ -429,6 +492,41 @@ async def _dl_media(dl_client, msg, file):
 
     await asyncio.gather(*[_dl_part(i) for i in range(_threads)])
     return _out
+
+
+async def _dl_media(dl_client, msg, file):
+    """下载一条消息的媒体，带就地重试。下载失败就地重试 5 次（每次隔 3 秒），不挪到最后——放最后会打乱顺序，
+    失败的照片会跑到所有视频后面去。5 次都失败才记失败、跳过这张，继续搬下一张。
+    取消和 FloodWait 不重试，直接往上抛。返回下载到的文件路径，失败返回 None。
+    文件引用过期时（大单子下到后面，扫帖时拿到的引用过期了），先重新取一次消息拿新引用再下，
+    光重试同一个过期引用是没用的。"""
+    _last_e = None
+    for _attempt in range(5):
+        try:
+            return await _dl_once(dl_client, msg, file)
+        except (asyncio.CancelledError, FloodWaitError):
+            raise
+        except Exception as e:
+            # 文件引用过期：重试同一个过期引用没用，先重新取一次消息拿新引用
+            _em = str(e).lower()
+            if "file reference" in _em and "expired" in _em:
+                try:
+                    _peer = getattr(msg, "peer_id", None)
+                    _fresh = await dl_client.get_messages(_peer, ids=msg.id) if _peer is not None else None
+                    if _fresh is not None:
+                        msg = _fresh
+                        print(f"  文件引用过期（消息 {msg.id}），已重新取消息，马上再试", flush=True)
+                        continue
+                except (asyncio.CancelledError, FloodWaitError):
+                    raise
+                except Exception:
+                    pass
+            _last_e = e
+            if _attempt < 4:
+                print(f"  下载失败（消息 {getattr(msg, 'id', '?')}，{e}），3 秒后重试（第 {_attempt + 2}/5 次）", flush=True)
+                await asyncio.sleep(3)
+    print(f"  下载失败（消息 {getattr(msg, 'id', '?')}，{_last_e}），5 次都失败，跳过这张", flush=True)
+    return None
 
 
 async def _upload_parallel(client, file_path):
@@ -549,34 +647,32 @@ def _counts_text(counts):
 
 
 def pick_preview(intro, rest):
-    """预览：先按原帖顺序取总览媒体（图和视频都留着，不专门去掉视频），
-    不足 5 个再从后面的内容里拿照片补（不拿视频）；
-    既没图也没视频就用第 1 条。"""
-    cands = [m for m in intro if _is_photo_msg(m) or _is_video_msg(m)]
+    """预览：4 张照片，不放视频。先按原帖顺序取总览里的照片，不足 4 张再从后面的内容里拿照片补；
+    一张照片都没有就用 3 个视频；既没图也没视频就用第 1 条。"""
+    photos = [m for m in intro if _is_photo_msg(m)]
     fill = [m for m in rest if _is_photo_msg(m)]
-    out = (cands + fill)[:5]
+    out = (photos + fill)[:4]
     if out:
         return out
     pool = list(intro) + list(rest)
     videos = [m for m in pool if _is_video_msg(m)]
     if videos:
-        return videos[:1]
+        return videos[:3]
     return pool[:1]
 
 
 def preview_candidates(intro, rest):
-    """预览候选：先按原帖顺序取总览媒体（图和视频都留着，不专门去掉视频），
-    不足 5 个再从后面的内容里拿照片补（不拿视频），最多 15 个，
-    下来按内容去重，凑够 5 个不一样的为止；既没图也没视频用第 1 条。"""
-    cands = [m for m in intro if _is_photo_msg(m) or _is_video_msg(m)]
+    """预览候选：先按原帖顺序取总览里的照片，不足再从后面的内容里拿照片补，最多 15 个，
+    下来按内容去重，凑够 4 张不一样的为止；一张照片都没有就用 3 个视频；既没图也没视频用第 1 条。"""
+    photos = [m for m in intro if _is_photo_msg(m)]
     fill = [m for m in rest if _is_photo_msg(m)]
-    out = (cands + fill)[:15]
+    out = (photos + fill)[:15]
     if out:
         return out
     pool = list(intro) + list(rest)
     videos = [m for m in pool if _is_video_msg(m)]
     if videos:
-        return videos[:1]
+        return videos[:3]
     return pool[:1]
 
 
@@ -1079,13 +1175,14 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
     src_entities = extract_entities(src_group[0])
     src_buttons = extract_buttons(src_group[0])
 
-    # --- 有真实评论串也走 5 个预览媒体模式：新帖是预览帖（总览媒体按原帖顺序，不足 5 个拿评论区照片补），
+    # --- 有真实评论串也走 4 张照片预览模式：新帖是预览帖（总览照片按原帖顺序，不足 4 张拿评论区照片补），
     # 评论区只搬评论区原本的全部内容，和预览重复的也照搬；
     # 总览媒体里没进预览的多余部分，放评论区开头，不会丢 ---
     preview_dest_post = None
     preview_count = 0
     preview_hashes = set()
     intro_leftover = []
+    album_overflow = False
     if not adjacent_scan and has_comments:
         _pool = [m for m in src_group if getattr(m, "media", None)] + list(comments)
         if any(getattr(m, "media", None) for m in _pool):
@@ -1094,8 +1191,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             _files = []
             _kept_ids = set()
             for m in _preview_cands:
-                if len(_files) >= 5:
+                if len(_files) >= 4:
                     break
+                if m.id in _kept_ids:
+                    continue
                 if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                     raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
                 traffic_state["used"] = check_and_reserve_traffic_state(
@@ -1179,13 +1278,13 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 delete_files(_files)
             print(f"目标新帖已发（直接搬一组）：{preview_dest_post.id}", flush=True)
             return preview_dest_post.id, 0, 0, 0, tuple(_failed)
-        # >10：先发预览帖（总览媒体按原帖顺序，不足 5 个拿相邻内容里的照片补），
+        # >10：先发预览帖（总览照片按原帖顺序，不足 4 张拿相邻内容里的照片补），
         # 再把后面紧挨着的全部内容搬进评论区（和预览重复的也照搬，评论区就是原本的那些内容）
         _preview_cands = preview_candidates(
             [m for m in src_group if getattr(m, "media", None)], list(comments))
         _files = []
         for m in _preview_cands:
-            if len(_files) >= 5:
+            if len(_files) >= 4:
                 break
             if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                 raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
@@ -1226,6 +1325,66 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             delete_files(_files)
         print(f"预览帖已发：{preview_dest_post.id}", flush=True)
         # 评论区就是扫出来的相邻内容本身（不含总览），和预览重复的也照搬；不把预览整体再搬一次
+    if not has_comments and not adjacent_scan and preview_dest_post is None:
+        # 相册溢出：没有真实评论串、也不是相邻内容，但东西多（>=10），也走预览+评论模式，
+        # 评论区放全部内容（含预览那几张），这样老相册重发也能整理成一帖一串；
+        # 不到 10 个就直接走下面的一组直发，不拆预览
+        _src_media = [m for m in src_group if getattr(m, "media", None)]
+        if len(_src_media) >= 10:
+            album_overflow = True
+            await _require_dest_discussion(client, dest_channel)
+            _preview_cands = preview_candidates(_src_media, [])
+            _files = []
+            _kept_ids = set()
+            for m in _preview_cands:
+                if len(_files) >= 4:
+                    break
+                if m.id in _kept_ids:
+                    continue
+                if max_file_mb and msg_file_size_mb(m) > max_file_mb:
+                    raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
+                traffic_state["used"] = check_and_reserve_traffic_state(
+                    traffic_file, traffic_state,
+                    traffic_limit_gb, traffic_mode, int(m.file.size or 0))
+                check_disk(tmpdir, min_free_mb, msg_file_size_mb(m))
+                p = await _dl_media(client, m, tmpdir)
+                if p:
+                    _h = file_md5(p)
+                    if _h is not None and _h in preview_hashes:
+                        print(f"  预览跳过重复图片（消息 {m.id}，内容和前面一张一样）", flush=True)
+                        try:
+                            Path(p).unlink()
+                        except Exception:
+                            pass
+                        continue
+                    if _h is not None:
+                        preview_hashes.add(_h)
+                    _files.append(p)
+                    _kept_ids.add(m.id)
+                else:
+                    _add_fail(_failed, m)
+            preview_count = len(_files)
+            print(f"相册溢出共 {len(_src_media)} 条（>=10），预览用 {preview_count} 个（已去重），评论区再搬全部", flush=True)
+            if not _files:
+                raise ValueError("源帖没有能下载的文件")
+            try:
+                _preview_cap = raw_text_of(src_group[0]) or raw_text_of(src_post) or None
+                if len(_files) == 1:
+                    preview_dest_post = await _send_file(
+                        client, dest_channel, _files[0], caption=_preview_cap,
+                        entities=src_entities, buttons=src_buttons, what="发新帖（预览）")
+                else:
+                    r = await _send_file(
+                        client, dest_channel, _files, caption=_preview_cap,
+                        entities=src_entities, buttons=src_buttons, what="发新帖（预览）")
+                    preview_dest_post = r[0] if isinstance(r, list) else r
+            finally:
+                delete_files(_files)
+            print(f"预览帖已发：{preview_dest_post.id}", flush=True)
+            # 评论区放全部内容（含预览那几张），总览多余部分不再单独放开头
+            comments = list(_src_media)
+            has_comments = True
+            intro_leftover = []
     if preview_dest_post is not None:
         dest_post = preview_dest_post
     elif src_post.media:
@@ -1388,10 +1547,14 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             if not pairs:
                 continue
             files = [p for _, p in pairs]
-            # 标题：这组里第一张留下来且带文字的，配文保留
+            # 标题：这组里第一张留下来且带文字的，配文保留；
+            # 相册溢出时标题清掉，评论区只放媒体，不跟预览帖重复
             _cap_m = next((m for m, _ in pairs if (raw_text_of(m) or "").strip()), None)
             caption = raw_text_of(_cap_m) if _cap_m else None
             cap_ents = extract_entities(_cap_m) if _cap_m else None
+            if album_overflow:
+                caption = None
+                cap_ents = None
             for batch_no, batch in enumerate(chunks(files, 10), 1):
                 batch_mb = sum(Path(p).stat().st_size for p in batch if Path(p).exists()) / (1024 * 1024)
                 try:
@@ -1414,6 +1577,33 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                             entities=cap_ents if batch_no == 1 else None,
                             comment_to=dest_post.id,
                             what=f"媒体评论 {_kind} 第 {batch_no} 批")
+                except Exception as e:
+                    # 整组发失败（比如其中一张 Telegram 不认，Media invalid）：
+                    # 改成一张一张发，坏的那张跳过记失败，好的照常发，别让一张坏文件毁了整组
+                    print(f"  [{_kind} 第 {batch_no} 批] 整组发失败（{e}），改单张发", flush=True)
+                    _cap = caption if batch_no == 1 else None
+                    _cap_e = cap_ents if batch_no == 1 else None
+                    _p2m = {p: m for m, p in pairs}
+                    for _single in batch:
+                        if not Path(_single).exists():
+                            continue
+                        try:
+                            await _send_file(
+                                client, dest_channel, _single,
+                                caption=_cap, entities=_cap_e, comment_to=dest_post.id,
+                                what=f"媒体评论 {_kind} 单张（补发）")
+                            _cap = None
+                            _cap_e = None
+                        except Exception as e2:
+                            _m = _p2m.get(_single)
+                            print(f"  跳过坏文件（消息 {_m.id if _m else '?'}，{e2}）", flush=True)
+                            if _m is not None:
+                                _add_fail(_failed, _m)
+                        finally:
+                            delete_files([_single])
+                        await asyncio.sleep(1)
+                    print(f"  [{_kind} {_chunk_no}/{_total_chunks}] 媒体评论已发（单张补发）", flush=True)
+                    continue
                 finally:
                     delete_files(batch)
                 print(f"  [{_kind} {_chunk_no}/{_total_chunks}] 媒体评论已发（{len(batch)} 张）", flush=True)
@@ -1546,6 +1736,24 @@ async def main():
         bot_me = await bot_client.get_me()
         print(f"Bot 已登录：@{getattr(bot_me, 'username', '')}（{bot_me.id}），把帖子转发给这个 Bot 就开始搬。", flush=True)
         print("Bot 里也能发命令：/set_dest @新频道、/dest、/traffic、/today、/help", flush=True)
+        # Bot 菜单命令：让用户在 Bot 里打 / 就能看到命令列表
+        try:
+            await bot_client(_tl_functions.bots.SetBotCommandsRequest(
+                scope=_tl_types.BotCommandScopeDefault(),
+                lang_code="",
+                commands=[
+                    _tl_types.BotCommand(command="start", description="打开菜单"),
+                    _tl_types.BotCommand(command="set_dest", description="设目标频道"),
+                    _tl_types.BotCommand(command="dest", description="看当前目标频道"),
+                    _tl_types.BotCommand(command="traffic", description="看流量"),
+                    _tl_types.BotCommand(command="today", description="看今天流量"),
+                    _tl_types.BotCommand(command="progress", description="看搬运进度"),
+                    _tl_types.BotCommand(command="cancel", description="取消搬运"),
+                    _tl_types.BotCommand(command="help", description="帮助"),
+                ]))
+            print("Bot 菜单命令已注册", flush=True)
+        except Exception as e:
+            print(f"Bot 菜单命令注册失败（{e}），不影响搬运", flush=True)
 
     queue = asyncio.Queue()
     recent = {}  # (频道, 帖ID) -> 时间戳，去重：同一条 5 分钟内只搬一次
@@ -1560,6 +1768,8 @@ async def main():
         if not job_state.get("running"):
             return "现在没有在搬的。"
         _p = job_state.get("progress") or "刚开始，还没有进度。"
+        if job_state.get("kind") == "append":
+            return f"正在追加：{job_state.get('desc', '')}\n{_p}"
         return f"正在搬：{job_state.get('desc', '')}\n{_p}"
 
     async def worker():
@@ -1571,6 +1781,7 @@ async def main():
             _only_ids = _item[5] if len(_item) > 5 else None
             tmpdir = Path(tempfile.mkdtemp(prefix="copy_listener_"))
             job_state["running"] = True
+            job_state["kind"] = "copy"
             job_state["job_id"] = _jid
             if src_ref == "direct_batch":
                 # src_post_id 是 (items, mode)，直接拼会把一整串对象地址打出来：只写个数
@@ -1600,7 +1811,7 @@ async def main():
                 except Exception:
                     _dest_name = str(dest_now)
                 # 无来源批量搬：src_post_id 是一批 (event, message)，
-                # ≤10 直接搬成一组，>10 先发预览帖（按原帖顺序取前 5 个图/视频），评论区再搬全部内容
+                # ≤10 直接搬成一组，>10 先发预览帖（按原帖顺序取前 4 张照片），评论区再搬全部内容
                 if src_ref == "direct_batch":
                     # src_post_id 是 (items, mode)，mode: normal=直接搬，preview=预览+评论，auto=≤10直接、>10预览
                     if isinstance(src_post_id, tuple) and len(src_post_id) == 2:
@@ -1647,7 +1858,7 @@ async def main():
                                     args.traffic_file, traffic_state,
                                     settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(_m.file.size or 0))
                                 check_disk(tmpdir, settings_holder["min_free_mb"], msg_file_size_mb(_m))
-                                _p = await _await_cancellable(_dl_media(_dl[_m.id], _m, str(tmpdir / f"file_{_m.id}")), cancel_event)
+                                _p = await _await_cancellable(_dl_media(_dl[_m.id], _m, str(tmpdir / _dl_name(_m))), cancel_event)
                                 if _p:
                                     _paths.append(_p)
                                 else:
@@ -1670,6 +1881,39 @@ async def main():
                                     dest_id = sent.id if hasattr(sent, "id") else sent[0].id
                                 _posts += 1
                                 job_state["progress"] = f"正常转发：第 {_posts}/{_total_groups} 组（共 {total} 个）"
+                            except Exception as e:
+                                # 整组发失败（比如其中一张 Telegram 不认，Media invalid）：
+                                # 改成一张一张发，坏的那张跳过记失败，好的照常发，别让一张坏文件毁了整组
+                                print(f"  [正常转发第 {_posts + 1} 组] 整组发失败（{e}），改单张发", flush=True)
+                                _cap = _cap_text if _posts == 0 else None
+                                _ce = _cap_ents if _posts == 0 else None
+                                _cb = _cap_btns if _posts == 0 else None
+                                _sent_any = False
+                                for _i, _single in enumerate(_paths):
+                                    if not Path(_single).exists():
+                                        continue
+                                    try:
+                                        _s = await _send_file(
+                                            client, dest_now, _single, caption=_cap,
+                                            entities=_ce, buttons=_cb, what="发新帖（单张补发）")
+                                        if dest_id is None:
+                                            dest_id = _s.id if hasattr(_s, "id") else _s[0].id
+                                        _sent_any = True
+                                        _cap = None
+                                        _ce = None
+                                        _cb = None
+                                    except Exception as e2:
+                                        _m = _chunk[_i] if _i < len(_chunk) else None
+                                        print(f"  跳过坏文件（消息 {_m.id if _m else '?'}，{e2}）", flush=True)
+                                        if _m is not None:
+                                            _add_fail(_b_failed, _m)
+                                    finally:
+                                        delete_files([_single])
+                                    await asyncio.sleep(1)
+                                if _sent_any:
+                                    _posts += 1
+                                    job_state["progress"] = f"正常转发：第 {_posts}/{_total_groups} 组（共 {total} 个）"
+                                continue
                             finally:
                                 delete_files(_paths)
                             await asyncio.sleep(1)
@@ -1680,12 +1924,12 @@ async def main():
                         if any(_b_failed):
                             await event.reply(f"失败：{_counts_text(_b_failed)}")
                         continue
-                    # 预览+评论：先发预览帖（按原帖顺序取前 5 个不一样的图/视频），再把剩下的搬进评论区（选 2 时不管几个都走这里）
+                    # 预览+评论：先发预览帖（按原帖顺序取前 4 张不一样的照片），再把剩下的搬进评论区（选 2 时不管几个都走这里）
                     _preview_cands = preview_candidates(list(_msgs), [])
                     _preview_hashes = set()
                     _files = []
                     for _m in _preview_cands:
-                        if len(_files) >= 5:
+                        if len(_files) >= 4:
                             break
                         if settings_holder["max_file_mb"] and msg_file_size_mb(_m) > settings_holder["max_file_mb"]:
                             print(f"  跳过超大文件：{msg_file_size_mb(_m):.0f}MB > {settings_holder['max_file_mb']}MB（消息 {_m.id}）", flush=True)
@@ -1695,7 +1939,7 @@ async def main():
                             args.traffic_file, traffic_state,
                             settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(_m.file.size or 0))
                         check_disk(tmpdir, settings_holder["min_free_mb"], msg_file_size_mb(_m))
-                        _p = await _await_cancellable(_dl_media(_dl[_m.id], _m, str(tmpdir / f"file_{_m.id}")), cancel_event)
+                        _p = await _await_cancellable(_dl_media(_dl[_m.id], _m, str(tmpdir / _dl_name(_m))), cancel_event)
                         if _p:
                             _h = file_md5(_p)
                             if _h is not None and _h in _preview_hashes:
@@ -1784,6 +2028,30 @@ async def main():
                                         entities=cap_ents if batch_no == 1 else None,
                                         comment_to=dest_post.id,
                                         what=f"媒体评论 {gi} 第 {batch_no} 批")
+                            except Exception as e:
+                                # 整组发失败（比如其中一张 Telegram 不认，Media invalid）：
+                                # 改成一张一张发，坏的那张跳过记失败，好的照常发
+                                print(f"  [媒体评论 {gi} 第 {batch_no} 批] 整组发失败（{e}），改单张发", flush=True)
+                                _cap = caption if batch_no == 1 else None
+                                _cap_e = cap_ents if batch_no == 1 else None
+                                for _single in batch:
+                                    if not Path(_single).exists():
+                                        continue
+                                    try:
+                                        await _send_file(
+                                            client, dest_now, _single,
+                                            caption=_cap, entities=_cap_e,
+                                            comment_to=dest_post.id,
+                                            what=f"媒体评论 {gi} 单张（补发）")
+                                        _cap = None
+                                        _cap_e = None
+                                    except Exception as e2:
+                                        print(f"  跳过坏文件（{e2}）", flush=True)
+                                    finally:
+                                        delete_files([_single])
+                                    await asyncio.sleep(1)
+                                print(f"  [{gi}/{len(groups)}] 媒体评论已发（单张补发）", flush=True)
+                                continue
                             finally:
                                 delete_files(batch)
                             print(f"  [{gi}/{len(groups)}] 媒体评论已发（{len(batch)} 张）", flush=True)
@@ -1819,7 +2087,7 @@ async def main():
                     _buttons = []
                     _total_sz = 0
                     for _m in _msgs:
-                        _p = await _dl_media(dl_client, _m, str(tmpdir / f"file_{_m.id}"))
+                        _p = await _dl_media(dl_client, _m, str(tmpdir / _dl_name(_m)))
                         if not _p:
                             continue
                         _paths.append(_p)
@@ -1920,6 +2188,7 @@ async def main():
                     pass
             finally:
                 job_state["running"] = False
+                job_state["kind"] = None
                 job_state["desc"] = ""
                 job_state["progress"] = ""
                 job_state["job_id"] = None
@@ -2017,6 +2286,299 @@ async def main():
             if _b:
                 _b["task"] = None
 
+    # --- 追加到评论区：发自己频道帖子的链接，再发文件，就把文件追加到那个帖子的评论区 ---
+    # 用户已不再搬自己频道的内容，所以自己频道链接 = 直接追加，不用再问。
+    # 去重靠 Telegram 文件指纹（photo/document id），不用下载评论区内容就能比对。
+    append_state = {"target": None, "until": 0, "items": [],
+                    "last_arrival": 0, "task": None, "flush_task": None, "event": None,
+                    "comment_fetched": set()}
+
+    def _append_clear(cancel_flush=True):
+        """退出追加模式。cancel_flush 为 True 时也停掉正在跑的追加冲刷任务。"""
+        _ft = append_state.get("flush_task")
+        if cancel_flush and _ft is not None and not _ft.done():
+            _ft.cancel()
+        _t = append_state.get("task")
+        if _t is not None and not _t.done():
+            _t.cancel()
+        append_state["target"] = None
+        append_state["items"] = []
+        append_state["task"] = None
+        append_state["flush_task"] = None
+        append_state["event"] = None
+        append_state["comment_fetched"] = set()
+
+    async def _append_timeout(event):
+        """追加模式 5 分钟有效：到点还没发文件就退出。追加正在跑的时候不退出。"""
+        try:
+            while True:
+                _left = append_state.get("until", 0) - time.time()
+                if _left <= 0:
+                    break
+                await asyncio.sleep(min(_left, 5))
+            if append_state.get("flush_task") is not None and not append_state["flush_task"].done():
+                return
+            if append_state.get("target") is not None:
+                _append_clear()
+                try:
+                    await event.reply("追加模式超时了（5 分钟没发文件），已退出。想追加再发一次链接。")
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+
+    async def _append_fetch_comments(src_ref, src_post_id):
+        """追加用：取源帖的评论串媒体。返回带媒体的评论消息列表（时间正序）。
+        取不到（没评论串、被删、没权限）就返回 []，不报错，追加只走帖子本身。"""
+        _comments = []
+        try:
+            _ent = await client.get_entity(src_ref)
+        except Exception as e:
+            print(f"  追加取评论：拿不到源频道（{e}）", flush=True)
+            return []
+        try:
+            _disc = await client(GetDiscussionMessageRequest(peer=_ent, msg_id=src_post_id))
+            if _disc.messages:
+                async for _m in client.iter_messages(_ent, reply_to=src_post_id):
+                    _comments.append(_m)
+                _comments.reverse()
+                if not _comments:
+                    # 讨论串是空的：试试后面紧挨着的内容（#话题分组的套图）
+                    try:
+                        async for _m in client.iter_messages(_ent, min_id=src_post_id, max_id=src_post_id + 500, reverse=True):
+                            _txt = raw_text_of(_m)
+                            if _txt and "#" in _txt:
+                                break
+                            if _m.media:
+                                _comments.append(_m)
+                    except Exception:
+                        pass
+        except Exception:
+            # 备用：直接按 reply_to 读回复
+            try:
+                _comments = []
+                async for _m in client.iter_messages(_ent, reply_to=src_post_id):
+                    _comments.append(_m)
+                _comments.reverse()
+            except Exception as e:
+                print(f"  追加取评论失败（{e}），只追加帖子本身", flush=True)
+                return []
+        _media = [m for m in _comments if getattr(m, "media", None)]
+        if _media:
+            print(f"  追加取评论：源帖 {src_post_id} 评论区媒体 {len(_media)} 个", flush=True)
+        return _media
+
+    async def flush_append_buffer():
+        """追加冲刷：等 5 秒没新文件就开追加。追加时又来了新文件，做完这批再追加下一批。"""
+        _t = append_state.get("task")
+        if _t is not None and not _t.done():
+            _t.cancel()
+        append_state["task"] = None
+        try:
+            while True:
+                # 等 5 秒没新消息，认为这一波到齐了
+                while True:
+                    await asyncio.sleep(0.5)
+                    if not append_state["items"]:
+                        job_state["running"] = False
+                        job_state["kind"] = None
+                        job_state["desc"] = ""
+                        job_state["progress"] = ""
+                        job_state["job_id"] = None
+                        _append_clear(cancel_flush=False)
+                        return
+                    if time.time() - append_state["last_arrival"] >= 5.0:
+                        break
+                _items = append_state["items"]
+                append_state["items"] = []
+                _target, _post_id = append_state["target"]
+                _event = append_state["event"]
+                _tmp = Path(tempfile.mkdtemp(prefix="copy_listener_append_"))
+                _failed = [0, 0, 0]
+                job_state["running"] = True
+                job_state["kind"] = "append"
+                job_state["job_id"] = None
+                job_state["desc"] = f"帖子 {_post_id}"
+                job_state["progress"] = "正在比对已有文件…"
+                try:
+                    await _require_dest_discussion(client, _target)
+                    # 读目标帖 + 相册兄弟 + 评论区回复的指纹，重复的跳过，不用下载
+                    _existing = set()
+                    try:
+                        _tpost = await client.get_messages(_target, ids=_post_id)
+                        if _tpost is not None:
+                            _fp = _file_fp(_tpost)
+                            if _fp:
+                                _existing.add(_fp)
+                            _gid = getattr(_tpost, "grouped_id", None)
+                            if _gid:
+                                _sib = await client.get_messages(_target, ids=list(range(max(1, _post_id - 10), _post_id + 11)))
+                                for _m in (_sib or []):
+                                    if _m and getattr(_m, "grouped_id", None) == _gid:
+                                        _fp2 = _file_fp(_m)
+                                        if _fp2:
+                                            _existing.add(_fp2)
+                        _root = await _dest_discussion_root(client, _target, _post_id)
+                        if _root is not None:
+                            _replies = await client.get_messages(_root.chat_id, reply_to=_root.id, limit=500)
+                            for _m in (_replies or []):
+                                _fp3 = _file_fp(_m)
+                                if _fp3:
+                                    _existing.add(_fp3)
+                    except Exception as e:
+                        print(f"  追加读已有指纹失败（{e}），按全部是新的处理", flush=True)
+                    _msgs = sorted([_m for _e, _m in _items], key=lambda m: m.id)
+                    _dl = {_m.id: ((_e.client or client) if _e is not None else client) for _e, _m in _items}
+                    _new = 0
+                    _dup = 0
+                    _sent = 0
+                    _n_downloaded = 0
+                    # 比对完先提示：新加几个、重复几个（只数带媒体能下的，网页预览那种不算）
+                    _n_pre_new = 0
+                    _n_pre_dup = 0
+                    _seen_pre = set(_existing)
+                    for _m in _msgs:
+                        if not getattr(_m, "media", None):
+                            continue
+                        if getattr(_m, "file", None) is None:
+                            continue
+                        _fp = _file_fp(_m)
+                        if _fp is not None and _fp in _seen_pre:
+                            _n_pre_dup += 1
+                        else:
+                            _n_pre_new += 1
+                            if _fp is not None:
+                                _seen_pre.add(_fp)
+                    _n_total = _n_pre_new + _n_pre_dup
+                    if _event is not None:
+                        try:
+                            await _event.reply(f"比对完了\n新加：{_n_pre_new} 个，跳过重复：{_n_pre_dup} 个\n开始下载…")
+                        except Exception:
+                            pass
+                    job_state["progress"] = f"已下载 0/{_n_total} 个，已发送 0/{_n_total} 个，跳过重复 {_n_pre_dup} 个"
+                    for _chunk in chunks(_msgs, 10):
+                        _pairs = []
+                        for _m in _chunk:
+                            _fp = _file_fp(_m)
+                            if _fp is not None and _fp in _existing:
+                                _dup += 1
+                                print(f"  追加跳过重复（消息 {_m.id}）", flush=True)
+                                continue
+                            if _fp is not None:
+                                _existing.add(_fp)
+                            if not getattr(_m, "media", None):
+                                continue
+                            # 有媒体但没有可下载的文件（比如网页预览），跳过，别让它把整个追加弄崩
+                            _mf = getattr(_m, "file", None)
+                            if _mf is None:
+                                print(f"  追加跳过无文件媒体（消息 {_m.id}）", flush=True)
+                                continue
+                            if settings_holder["max_file_mb"] and msg_file_size_mb(_m) > settings_holder["max_file_mb"]:
+                                _add_fail(_failed, _m)
+                                continue
+                            traffic_state["used"] = check_and_reserve_traffic_state(
+                                args.traffic_file, traffic_state,
+                                settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(getattr(_mf, "size", 0) or 0))
+                            check_disk(_tmp, settings_holder["min_free_mb"], msg_file_size_mb(_m))
+                            _p = await _dl_media(_dl[_m.id], _m, _tmp)
+                            if _p:
+                                _pairs.append((_m, _p))
+                                _n_downloaded += 1
+                                job_state["progress"] = f"已下载 {_n_downloaded}/{_n_total} 个，已发送 {_new}/{_n_total} 个，跳过重复 {_dup} 个"
+                            else:
+                                _add_fail(_failed, _m)
+                        if not _pairs:
+                            continue
+                        _files = [p for _, p in _pairs]
+                        _cap_m = next((m for m, _ in _pairs if (raw_text_of(m) or "").strip()), None)
+                        _cap = raw_text_of(_cap_m) if _cap_m else None
+                        _ce = extract_entities(_cap_m) if _cap_m else None
+                        try:
+                            await _send_file(
+                                client, _target, _files if len(_files) > 1 else _files[0],
+                                caption=_cap, entities=_ce, comment_to=_post_id,
+                                what="追加到评论区")
+                            _new += len(_files)
+                            _sent += 1
+                            job_state["progress"] = f"已下载 {_n_downloaded}/{_n_total} 个，已发送 {_new}/{_n_total} 个，跳过重复 {_dup} 个"
+                        except Exception as e:
+                            print(f"  追加整组发失败（{e}），改单张发", flush=True)
+                            for _m, _single in _pairs:
+                                if not Path(_single).exists():
+                                    continue
+                                try:
+                                    await _send_file(
+                                        client, _target, _single,
+                                        caption=_cap, entities=_ce, comment_to=_post_id,
+                                        what="追加到评论区（单张补发）")
+                                    _new += 1
+                                    _cap = None
+                                    _ce = None
+                                    job_state["progress"] = f"已下载 {_n_downloaded}/{_n_total} 个，已发送 {_new}/{_n_total} 个，跳过重复 {_dup} 个"
+                                except Exception as e2:
+                                    print(f"  追加跳过坏文件（消息 {_m.id}，{e2}）", flush=True)
+                                    _add_fail(_failed, _m)
+                                finally:
+                                    delete_files([_single])
+                                await asyncio.sleep(1)
+                        finally:
+                            delete_files(_files)
+                        await asyncio.sleep(1)
+                    _reply = f"追加完了\n帖子：{_post_id}\n新加：{_new} 个\n跳过重复：{_dup} 个"
+                    if any(_failed):
+                        _reply += f"\n失败：{_counts_text(_failed)}"
+                    if _event is not None:
+                        try:
+                            await _event.reply(_reply)
+                        except Exception:
+                            pass
+                    try:
+                        shutil.rmtree(_tmp, ignore_errors=True)
+                    except Exception:
+                        pass
+                except CancelledJob:
+                    job_state["running"] = False
+                    job_state["kind"] = None
+                    job_state["desc"] = ""
+                    job_state["progress"] = ""
+                    job_state["job_id"] = None
+                    _append_clear(cancel_flush=False)
+                    return
+                except Exception as e:
+                    print(f"  追加失败（{e}）", flush=True)
+                    if _event is not None:
+                        try:
+                            await _event.reply(f"追加失败了：{e}")
+                        except Exception:
+                            pass
+                    try:
+                        shutil.rmtree(_tmp, ignore_errors=True)
+                    except Exception:
+                        pass
+                    job_state["running"] = False
+                    job_state["kind"] = None
+                    job_state["desc"] = ""
+                    job_state["progress"] = ""
+                    job_state["job_id"] = None
+                    _append_clear(cancel_flush=False)
+                    return
+                # 追加时又来了新文件，再跑一轮；没新文件就退出追加模式
+                if not append_state["items"]:
+                    job_state["running"] = False
+                    job_state["kind"] = None
+                    job_state["desc"] = ""
+                    job_state["progress"] = ""
+                    job_state["job_id"] = None
+                    _append_clear(cancel_flush=False)
+                    return
+        except asyncio.CancelledError:
+            job_state["running"] = False
+            job_state["kind"] = None
+            job_state["desc"] = ""
+            job_state["progress"] = ""
+            job_state["job_id"] = None
+            return
+
     async def enqueue_direct_batch(items, mode="auto"):
         if not items:
             return
@@ -2053,7 +2615,7 @@ async def main():
                                  Button.inline("2\ufe0f\u20e3 预览+评论", b"direct_opt:preview")]]
                 _opt_text = (f"无来源批量：已收到 {len(direct_state['items'])} 个，选一种：\n"
                              f"1 正常转发：直接搬成一组，不放评论区\n"
-                             f"2 预览+评论：新帖放前 5 个图/视频，评论区放全部\n"
+                             f"2 预览+评论：新帖放前 4 张照片，评论区放全部\n"
                              f"点之前确认已收到数和你转的数一致，不一致先别点，等它涨上去；180 秒不点就按正常转发搬。")
                 try:
                     direct_state["options_msg"] = await _ask_event.reply(_opt_text, buttons=_opt_buttons)
@@ -2069,7 +2631,7 @@ async def main():
                         _shown = len(direct_state["items"])
                         _new_text = (f"无来源批量：已收到 {_shown} 个，选一种：\n"
                                      f"1 正常转发：直接搬成一组，不放评论区\n"
-                                     f"2 预览+评论：新帖放前 5 个图/视频，评论区放全部\n"
+                                     f"2 预览+评论：新帖放前 4 张照片，评论区放全部\n"
                                      f"点之前确认已收到数和你转的数一致，不一致先别点，等它涨上去；180 秒不点就按正常转发搬。")
                         try:
                             await direct_state["options_msg"].edit(_new_text, buttons=_opt_buttons)
@@ -2163,10 +2725,10 @@ async def main():
         for _i in range(0, min(len(b), 8), 2):
             _pair = b[_i:_i + 2]
             rows.append([Button.inline(f"📺 {c.get('title') or c.get('id')}", f"dest:{c.get('id')}".encode()[:64]) for c in _pair])
+        rows.append([Button.inline("📈 进度", b"menu_progress")])
         rows.append([Button.inline("➕ 绑定新频道", b"bind_new"), Button.inline("🗑️ 删除绑定", b"del_bind")])
         rows.append([Button.inline("📊 流量相关", b"menu_traffic_sub"), Button.inline("⚙️ 设置", b"menu_settings")])
         rows.append([Button.inline("❓ 帮助", b"menu_help"), Button.inline("❌ 取消搬运", b"menu_cancel")])
-        rows.append([Button.inline("📈 进度", b"menu_progress")])
         _d_raw = dest_holder["channel"]
         _d = "还没设"
         if _d_raw:
@@ -2192,8 +2754,10 @@ async def main():
 
     async def process_event(event):
         text = (event.message.text or "").strip()
-        # 中途取消：/cancel 或 /取消，正在搬的停下来，排队的清掉
+        # 中途取消：/cancel 或 /取消，正在搬的停下来，排队的清掉；追加模式也一起退出
         if text in ("/cancel", "/取消", "/stop", "取消"):
+            if append_state.get("target") is not None:
+                _append_clear()
             await event.reply(await request_cancel())
             return
         # 查进度：/进度，正在搬就回组数和条数，没在搬就说一声
@@ -2560,6 +3124,31 @@ async def main():
                 f"磁盘剩余低于 {settings_holder['min_free_mb']}MB 就停。\n"
                 f"当前磁盘剩余约 {free:.0f}MB。发完一批立即删，不会一直占着。")
             return
+        # 追加模式进行中：发来的文件（转发或直接上传）都收进追加缓冲，不走正常搬运
+        if append_state.get("target") is not None and event.message.media:
+            if time.time() > append_state.get("until", 0):
+                _append_clear()
+            else:
+                append_state["items"].append((event, event.message))
+                append_state["last_arrival"] = time.time()
+                # 转发也带评论串：按转发来源取源帖的评论区媒体一起追加。
+                # 没来源的（重新上传）取不到评论串，只能追加转发的这几个文件。
+                try:
+                    _fwd = event.message.fwd_from
+                    if _fwd and isinstance(getattr(_fwd, "from_id", None), PeerChannel) and getattr(_fwd, "channel_post", None):
+                        _sref = int("-100" + str(_fwd.from_id.channel_id))
+                        _spid = _fwd.channel_post
+                        _ckey = (str(_sref), _spid)
+                        if _ckey not in append_state.get("comment_fetched", set()):
+                            append_state.setdefault("comment_fetched", set()).add(_ckey)
+                            _cmedia = await _append_fetch_comments(_sref, _spid)
+                            for _m in _cmedia:
+                                append_state["items"].append((None, _m))
+                except Exception as e:
+                    print(f"  追加取评论失败（{e}）", flush=True)
+                if append_state.get("flush_task") is None or append_state["flush_task"].done():
+                    append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
+                return
         src_ref = src_post_id = None
         _is_forward = False
         # 1) 转发的频道帖子：从转发信息里拿原频道 + 原帖 ID
@@ -2587,6 +3176,89 @@ async def main():
         if not dest_holder["channel"]:
             await event.reply("还没设目标频道，先发 /set_dest @新频道 来设，设好再转发这条。")
             return
+        # 链接里的频道是用户名（比如 shunv667），转发里的频道是数字 ID（-100...）：
+        # 同一个帖子两种写法，去重 key 对不上，就会重复搬。链接来时先把用户名换成数字 ID，
+        # 和转发统一。解析失败就用原用户名，不影响搬运本身。
+        if isinstance(src_ref, str):
+            try:
+                _ent = await client.get_entity(src_ref)
+                _cid = getattr(_ent, "id", None)
+                if _cid:
+                    src_ref = int("-100" + str(_cid))
+            except Exception:
+                pass
+        # 自己频道帖子的链接 = 追加到那个帖子的评论区（用户已不再搬自己频道的内容，直接追加，不用再问）；
+        # 外面频道的链接 / 转发 = 正常搬运，顺便退出追加模式（改主意了）。
+        if not _is_forward:
+            _own = {str(c.get("id")) for c in (settings_holder.get("bound_channels", []) or [])}
+            if dest_holder["channel"]:
+                _own.add(str(dest_holder["channel"]))
+            if str(src_ref) in _own:
+                _flushing = append_state.get("flush_task") is not None and not append_state["flush_task"].done()
+                if _flushing:
+                    await event.reply("正在追加上一批，稍等一下再发新链接。")
+                    return
+                append_state["target"] = (src_ref, src_post_id)
+                append_state["until"] = time.time() + 300
+                append_state["items"] = []
+                append_state["last_arrival"] = time.time()
+                append_state["event"] = event
+                _t = append_state.get("task")
+                if _t is not None and not _t.done():
+                    _t.cancel()
+                append_state["task"] = asyncio.create_task(_append_timeout(event))
+                await event.reply(
+                    f"追加模式：发要追加到这个帖子的文件或外面频道的链接，5 分钟内有效\n帖子：{src_ref}/{src_post_id}\n发完等 5 秒就开始追加，重复的会自动跳过。",
+                    buttons=[[Button.inline("❌ 取消追加", b"append_cancel")]])
+                return
+        # 追加模式里发外面频道的链接：不走正常搬运，服务器按链接把帖子取下来，媒体放进追加缓冲，
+        # 手机不用下载。自己频道的链接上面已经处理过了（进追加模式），到这里的都是外面频道的。
+        if append_state.get("target") is not None and not _is_forward:
+            try:
+                _link_post = await client.get_messages(src_ref, ids=src_post_id)
+            except Exception as e:
+                await event.reply(f"这个链接取不到帖子（{e}），追加模式还在，换个链接或直接发文件。")
+                return
+            if _link_post is None:
+                await event.reply("这个链接取不到帖子，追加模式还在，换个链接或直接发文件。")
+                return
+            _link_msgs = [_link_post]
+            _lgid = getattr(_link_post, "grouped_id", None)
+            if _lgid:
+                try:
+                    async for _m in client.iter_messages(src_ref, min_id=src_post_id - 10, max_id=src_post_id + 10):
+                        if getattr(_m, "grouped_id", None) == _lgid and _m.id != src_post_id:
+                            _link_msgs.append(_m)
+                    _link_msgs.sort(key=lambda x: x.id)
+                except Exception:
+                    pass
+            _link_media = [m for m in _link_msgs if getattr(m, "media", None)]
+            if not _link_media:
+                await event.reply("这个链接的帖子没有媒体可追加，追加模式还在，换个链接或直接发文件。")
+                return
+            for _m in _link_media:
+                append_state["items"].append((None, _m))
+            # 发链接也带评论串：取源帖的评论区媒体一起追加，重复的冲刷时按指纹跳过
+            _n_comment = 0
+            try:
+                _ckey = (str(src_ref), src_post_id)
+                if _ckey not in append_state.get("comment_fetched", set()):
+                    append_state.setdefault("comment_fetched", set()).add(_ckey)
+                    _cmedia = await _append_fetch_comments(src_ref, src_post_id)
+                    for _m in _cmedia:
+                        append_state["items"].append((None, _m))
+                    _n_comment = len(_cmedia)
+            except Exception as e:
+                print(f"  追加取评论失败（{e}）", flush=True)
+            append_state["last_arrival"] = time.time()
+            if append_state.get("flush_task") is None or append_state["flush_task"].done():
+                append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
+            _n_total = len(_link_media) + _n_comment
+            _cmt_txt = f"（含评论区 {_n_comment} 个）" if _n_comment else ""
+            await event.reply(f"链接已收到：{_n_total} 个文件加入追加{_cmt_txt}，等 5 秒就开始追加，重复的会自动跳过。")
+            return
+        if append_state.get("target") is not None:
+            _append_clear()
         key = (str(src_ref), src_post_id)
         now = time.time()
         if key in recent and now - recent[key] < 300:
@@ -2625,6 +3297,14 @@ async def main():
             return
         data = (event.data or b"").decode(errors="ignore")
         # 无来源批量选项：1 正常转发 / 2 预览+评论
+        # 追加模式的“取消追加”：退出追加模式，收到的文件不追加
+        if data == "append_cancel":
+            if append_state.get("target") is not None:
+                _append_clear()
+                await event.answer("已取消追加。")
+            else:
+                await event.answer("追加已经不在等了。")
+            return
         if data in ("direct_opt:normal", "direct_opt:preview"):
             if not direct_state.get("asking"):
                 await event.answer("这批已经处理过了。")
