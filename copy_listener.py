@@ -123,6 +123,10 @@ def parse_dest(value: str):
 
 def parse_link(link: str):
     link = link.strip()
+    # tg://openmessage?user_id=...&message_id=...（Bot/私聊里的单条消息）
+    m = re.search(r"tg://openmessage\?user_id=(\d+)&message_id=(\d+)", link)
+    if m:
+        return int(m.group(1)), int(m.group(2))
     m = re.search(r"(?:t\.me|telegram\.me)/c/(\d+)/(\d+)", link)
     if m:
         return int("-100" + m.group(1)), int(m.group(2))
@@ -130,6 +134,19 @@ def parse_link(link: str):
     if m:
         return m.group(1), int(m.group(2))
     return None, None
+
+
+def parse_range(text: str):
+    """一条消息里有两个 tg://openmessage 链接（同一个 user_id）时，
+    返回 (user_id, 起始消息号, 结束消息号)，否则返回 None。
+    用首尾两个链接按号段取一段消息，中间的都算上。"""
+    ms = re.findall(r"tg://openmessage\?user_id=(\d+)&message_id=(\d+)", text or "")
+    if len(ms) < 2:
+        return None
+    if len({int(u) for u, _ in ms}) != 1:
+        return None
+    ids = sorted(int(i) for _, i in ms)
+    return int(ms[0][0]), ids[0], ids[-1]
 
 
 def chunks(lst, n):
@@ -1197,6 +1214,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                     continue
                 if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                     raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
+                # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+                if getattr(m, "file", None) is None:
+                    print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
+                    continue
                 traffic_state["used"] = check_and_reserve_traffic_state(
                     traffic_file, traffic_state,
                     traffic_limit_gb, traffic_mode, int(m.file.size or 0))
@@ -1253,6 +1274,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
             for m in pool:
                 if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                     raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
+                # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+                if getattr(m, "file", None) is None:
+                    print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
+                    continue
                 traffic_state["used"] = check_and_reserve_traffic_state(
                     traffic_file, traffic_state,
                     traffic_limit_gb, traffic_mode, int(m.file.size or 0))
@@ -1288,6 +1313,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 break
             if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                 raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
+            # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+            if getattr(m, "file", None) is None:
+                print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
+                continue
             traffic_state["used"] = check_and_reserve_traffic_state(
                 traffic_file, traffic_state,
                 traffic_limit_gb, traffic_mode, int(m.file.size or 0))
@@ -1343,6 +1372,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                     continue
                 if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                     raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
+                # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+                if getattr(m, "file", None) is None:
+                    print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
+                    continue
                 traffic_state["used"] = check_and_reserve_traffic_state(
                     traffic_file, traffic_state,
                     traffic_limit_gb, traffic_mode, int(m.file.size or 0))
@@ -1395,6 +1428,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 continue
             if max_file_mb and msg_file_size_mb(m) > max_file_mb:
                 raise ValueError(f"源帖文件 {msg_file_size_mb(m):.0f}MB 超过上限 {max_file_mb}MB，已跳过")
+            # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+            if getattr(m, "file", None) is None:
+                print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
+                continue
             traffic_state["used"] = check_and_reserve_traffic_state(
                 traffic_file, traffic_state,
                 traffic_limit_gb, traffic_mode, int(m.file.size or 0))
@@ -1464,6 +1501,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                 print(f"  跳过超大文件：{msg_file_size_mb(m):.0f}MB > {max_file_mb}MB（消息 {m.id}）", flush=True)
                 _add_fail(_failed, m)
                 continue
+            # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+            if getattr(m, "file", None) is None:
+                print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
+                continue
             traffic_state["used"] = check_and_reserve_traffic_state(
                 traffic_file, traffic_state,
                 traffic_limit_gb, traffic_mode, int(m.file.size or 0))
@@ -1524,6 +1565,10 @@ async def copy_one(client, src_ref, src_post_id, dest_channel, tmpdir, limit=0,
                     print(f"  跳过超大文件：{msg_file_size_mb(m):.0f}MB > {max_file_mb}MB（消息 {m.id}）", flush=True)
                     skipped += 1
                     _add_fail(_failed, m)
+                    continue
+                # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+                if getattr(m, "file", None) is None:
+                    print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
                     continue
                 traffic_state["used"] = check_and_reserve_traffic_state(
                     traffic_file, traffic_state,
@@ -1854,6 +1899,10 @@ async def main():
                                     print(f"  跳过超大文件：{msg_file_size_mb(_m):.0f}MB > {settings_holder['max_file_mb']}MB（消息 {_m.id}）", flush=True)
                                     _add_fail(_b_failed, _m)
                                     continue
+                                # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+                                if getattr(_m, "file", None) is None:
+                                    print(f"  跳过无文件媒体（消息 {_m.id}）", flush=True)
+                                    continue
                                 traffic_state["used"] = check_and_reserve_traffic_state(
                                     args.traffic_file, traffic_state,
                                     settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(_m.file.size or 0))
@@ -1935,6 +1984,10 @@ async def main():
                             print(f"  跳过超大文件：{msg_file_size_mb(_m):.0f}MB > {settings_holder['max_file_mb']}MB（消息 {_m.id}）", flush=True)
                             _add_fail(_b_failed, _m)
                             continue
+                        # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+                        if getattr(_m, "file", None) is None:
+                            print(f"  跳过无文件媒体（消息 {_m.id}）", flush=True)
+                            continue
                         traffic_state["used"] = check_and_reserve_traffic_state(
                             args.traffic_file, traffic_state,
                             settings_holder["traffic_limit_gb"], settings_holder["traffic_mode"], int(_m.file.size or 0))
@@ -1994,6 +2047,10 @@ async def main():
                             if settings_holder["max_file_mb"] and msg_file_size_mb(m) > settings_holder["max_file_mb"]:
                                 print(f"  跳过超大文件：{msg_file_size_mb(m):.0f}MB > {settings_holder['max_file_mb']}MB（消息 {m.id}）", flush=True)
                                 _add_fail(_b_failed, m)
+                                continue
+                            # 有媒体但没有可下载的文件（比如投票、网页预览），跳过，别让它把整个搬运弄崩
+                            if getattr(m, "file", None) is None:
+                                print(f"  跳过无文件媒体（消息 {m.id}）", flush=True)
                                 continue
                             traffic_state["used"] = check_and_reserve_traffic_state(
                                 args.traffic_file, traffic_state,
@@ -2291,7 +2348,7 @@ async def main():
     # 去重靠 Telegram 文件指纹（photo/document id），不用下载评论区内容就能比对。
     append_state = {"target": None, "until": 0, "items": [],
                     "last_arrival": 0, "task": None, "flush_task": None, "event": None,
-                    "comment_fetched": set()}
+                    "comment_fetched": set(), "range_pending": None, "range_task": None}
 
     def _append_clear(cancel_flush=True):
         """退出追加模式。cancel_flush 为 True 时也停掉正在跑的追加冲刷任务。"""
@@ -2301,12 +2358,17 @@ async def main():
         _t = append_state.get("task")
         if _t is not None and not _t.done():
             _t.cancel()
+        _rt = append_state.get("range_task")
+        if _rt is not None and not _rt.done():
+            _rt.cancel()
         append_state["target"] = None
         append_state["items"] = []
         append_state["task"] = None
         append_state["flush_task"] = None
         append_state["event"] = None
         append_state["comment_fetched"] = set()
+        append_state["range_pending"] = None
+        append_state["range_task"] = None
 
     async def _append_timeout(event):
         """追加模式 5 分钟有效：到点还没发文件就退出。追加正在跑的时候不退出。"""
@@ -2324,6 +2386,124 @@ async def main():
                     await event.reply("追加模式超时了（5 分钟没发文件），已退出。想追加再发一次链接。")
                 except Exception:
                     pass
+        except asyncio.CancelledError:
+            pass
+
+    async def _detect_start_batch(user_id, anchor_id):
+        """在 Bot 对话里找两个 /start 之间的那一批媒体消息。
+        锚点可以是 /start 本身，也可以是那批里的任意一条内容。
+        找到就返回按 id 升序的媒体消息列表；找不到 /start 边界就返回 None，
+        调用方按老办法只取单条。"""
+        try:
+            _anchor = await client.get_messages(user_id, ids=anchor_id)
+        except Exception:
+            return None
+        if _anchor is None:
+            return None
+        _atext = (getattr(_anchor, "text", None) or "").strip()
+        _anchor_is_start = _atext.startswith("/start") and getattr(_anchor, "out", False)
+        # 批次起点：锚点本身是 /start 就用它，否则往前找最近的一个 /start
+        _start_id = None
+        if _anchor_is_start:
+            _start_id = anchor_id
+        else:
+            try:
+                async for _m in client.iter_messages(user_id, max_id=anchor_id, limit=500):
+                    _t = (getattr(_m, "text", None) or "").strip()
+                    if _t.startswith("/start") and getattr(_m, "out", False):
+                        _start_id = _m.id
+                        break
+            except Exception:
+                return None
+        if _start_id is None:
+            return None
+        # 批次终点：起点之后下一个 /start；没有就是最新一批，取到结尾
+        _end_id = None
+        try:
+            async for _m in client.iter_messages(user_id, min_id=_start_id, reverse=True, limit=500):
+                _t = (getattr(_m, "text", None) or "").strip()
+                if _t.startswith("/start") and getattr(_m, "out", False):
+                    _end_id = _m.id
+                    break
+        except Exception:
+            return None
+        # 收集起点之后、终点之前（或到结尾）的媒体消息
+        _media = []
+        try:
+            if _end_id:
+                _it = client.iter_messages(user_id, min_id=_start_id, max_id=_end_id, reverse=True, limit=500)
+            else:
+                _it = client.iter_messages(user_id, min_id=_start_id, reverse=True, limit=500)
+            async for _m in _it:
+                if getattr(_m, "media", None):
+                    _media.append(_m)
+        except Exception:
+            return None
+        if not _media:
+            return None
+        return _media
+
+    async def _append_add_tg_single(user_id, msg_id, event):
+        """追加里单条 tg://openmessage 链接：先试两个 /start 之间的一批（Bot 对话里），
+        找到就整批进追加；找不到 /start 边界就按老办法，只取那条消息 + 同相册的兄弟，放进追加缓冲。"""
+        # 1) 先试 /start 批次
+        _batch = await _detect_start_batch(user_id, msg_id)
+        if _batch:
+            for _m in _batch:
+                append_state["items"].append((None, _m))
+            append_state["last_arrival"] = time.time()
+            if append_state.get("flush_task") is None or append_state["flush_task"].done():
+                append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
+            await event.reply(
+                f"已识别到两个 /start 之间的一批：共 {len(_batch)} 个文件加入追加，发完点“发完了”立刻开始，不点就等 60 秒没新文件自动开始，重复的会自动跳过。",
+                buttons=[[Button.inline("✅ 发完了，开始追加", b"append_flush")]])
+            return len(_batch)
+        # 2) 老办法：单条 + 同相册
+        try:
+            _post = await client.get_messages(user_id, ids=msg_id)
+        except Exception as e:
+            await event.reply(f"这个链接取不到消息（{e}），追加模式还在，换个链接再发。")
+            return 0
+        if _post is None:
+            await event.reply("这个链接取不到消息，追加模式还在，换个链接再发。")
+            return 0
+        _msgs = [_post]
+        _gid = getattr(_post, "grouped_id", None)
+        if _gid:
+            try:
+                async for _m in client.iter_messages(user_id, min_id=msg_id - 10, max_id=msg_id + 10):
+                    if getattr(_m, "grouped_id", None) == _gid and _m.id != msg_id:
+                        _msgs.append(_m)
+                _msgs.sort(key=lambda x: x.id)
+            except Exception:
+                pass
+        _media = [m for m in _msgs if getattr(m, "media", None)]
+        if not _media:
+            await event.reply("这个链接的消息没有媒体可追加，追加模式还在，换个链接再发。")
+            return 0
+        for _m in _media:
+            append_state["items"].append((None, _m))
+        append_state["last_arrival"] = time.time()
+        if append_state.get("flush_task") is None or append_state["flush_task"].done():
+            append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
+        await event.reply(
+            f"链接已收到：{len(_media)} 个文件加入追加，发完点“发完了”立刻开始，不点就等 60 秒没新文件自动开始，重复的会自动跳过。",
+            buttons=[[Button.inline("✅ 发完了，开始追加", b"append_flush")]])
+        return len(_media)
+
+    async def _range_pending_timeout():
+        """等 10 秒没来第二条 tg 链接，就把暂存的第一条按单条处理。"""
+        try:
+            await asyncio.sleep(10)
+            _pend = append_state.get("range_pending")
+            if _pend is None:
+                return
+            append_state["range_pending"] = None
+            append_state["range_task"] = None
+            if append_state.get("target") is None:
+                return
+            _uid, _mid, _ev = _pend
+            await _append_add_tg_single(_uid, _mid, _ev)
         except asyncio.CancelledError:
             pass
 
@@ -2369,25 +2549,24 @@ async def main():
         return _media
 
     async def flush_append_buffer():
-        """追加冲刷：等 5 秒没新文件就开追加。追加时又来了新文件，做完这批再追加下一批。"""
+        """追加冲刷：等 60 秒没新文件就开追加（兜底）；平时发完点“发完了”按钮立刻冲。
+        追加时又来了新文件，做完这批再追加下一批。缓冲空了就退出冲刷任务，
+        不清追加模式——追加模式只由 5 分钟超时或取消来退出，这样晚到的文件还能继续收，按钮也还管用。"""
         _t = append_state.get("task")
         if _t is not None and not _t.done():
             _t.cancel()
         append_state["task"] = None
         try:
             while True:
-                # 等 5 秒没新消息，认为这一波到齐了
+                # 等 60 秒没新消息，认为这一波到齐了；缓冲空了就先退出冲刷任务，
+                # 不清追加模式，再来文件时会重新起冲刷
                 while True:
                     await asyncio.sleep(0.5)
-                    if not append_state["items"]:
-                        job_state["running"] = False
-                        job_state["kind"] = None
-                        job_state["desc"] = ""
-                        job_state["progress"] = ""
-                        job_state["job_id"] = None
-                        _append_clear(cancel_flush=False)
+                    if append_state.get("target") is None:
                         return
-                    if time.time() - append_state["last_arrival"] >= 5.0:
+                    if not append_state["items"]:
+                        return
+                    if time.time() - append_state["last_arrival"] >= 60.0:
                         break
                 _items = append_state["items"]
                 append_state["items"] = []
@@ -3126,7 +3305,10 @@ async def main():
             return
         # 追加模式进行中：发来的文件（转发或直接上传）都收进追加缓冲，不走正常搬运
         if append_state.get("target") is not None and event.message.media:
-            if time.time() > append_state.get("until", 0):
+            # 追加正在跑的时候，5 分钟到了也不清、不取消正在跑的，让后到的继续排队；
+            # 只有没在跑的时候超时才退出（和 _append_timeout 的逻辑一致）
+            _flushing = append_state.get("flush_task") is not None and not append_state["flush_task"].done()
+            if time.time() > append_state.get("until", 0) and not _flushing:
                 _append_clear()
             else:
                 append_state["items"].append((event, event.message))
@@ -3159,6 +3341,75 @@ async def main():
             src_ref = int("-100" + str(src_ref))
             src_post_id = fwd.channel_post
             _is_forward = True
+        # 1.5) 首尾两个 tg://openmessage 链接：按号段取一段消息（只在追加模式里用）
+        _range = parse_range(event.message.text or "")
+        if _range is not None:
+            _ruid, _rstart, _rend = _range
+            if append_state.get("target") is None:
+                await event.reply("发首尾链接要先进入追加模式：先发目标帖的链接，进去后再发首尾两个链接。")
+                return
+            try:
+                _rmsgs = []
+                async for _m in client.iter_messages(_ruid, min_id=_rstart - 1, max_id=_rend + 1, reverse=True):
+                    if getattr(_m, "media", None):
+                        _rmsgs.append(_m)
+            except Exception as e:
+                await event.reply(f"这段取不到（{e}），追加模式还在，检查一下两个链接是不是同一个对话、号段对不对。")
+                return
+            if not _rmsgs:
+                await event.reply("这段里没有带图片/视频的消息，追加模式还在，换一段再发。")
+                return
+            for _m in _rmsgs:
+                append_state["items"].append((None, _m))
+            append_state["last_arrival"] = time.time()
+            if append_state.get("flush_task") is None or append_state["flush_task"].done():
+                append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
+            await event.reply(
+                f"号段已收到：{_rstart}～{_rend} 共 {len(_rmsgs)} 个文件加入追加，发完点“发完了”立刻开始，不点就等 60 秒没新文件自动开始，重复的会自动跳过。",
+                buttons=[[Button.inline("✅ 发完了，开始追加", b"append_flush")]])
+            return
+        # 1.6) 单条 tg://openmessage 链接（追加模式）：先暂存 10 秒，等第二条凑成号段；
+        # 两条分开发也一样能凑号段。10 秒内没来第二条，就按单条处理。
+        if append_state.get("target") is not None and event.message.text:
+            _tgm = re.search(r"tg://openmessage\?user_id=(\d+)&message_id=(\d+)", event.message.text)
+            if _tgm and parse_range(event.message.text or "") is None:
+                _uid = int(_tgm.group(1))
+                _mid = int(_tgm.group(2))
+                _pend = append_state.get("range_pending")
+                if _pend is not None and _pend[0] == _uid:
+                    _rt = append_state.get("range_task")
+                    if _rt is not None and not _rt.done():
+                        _rt.cancel()
+                    append_state["range_pending"] = None
+                    append_state["range_task"] = None
+                    _start, _end = sorted([_pend[1], _mid])
+                    try:
+                        _rmsgs = []
+                        async for _m in client.iter_messages(_uid, min_id=_start - 1, max_id=_end + 1, reverse=True):
+                            if getattr(_m, "media", None):
+                                _rmsgs.append(_m)
+                    except Exception as e:
+                        await event.reply(f"这段取不到（{e}），追加模式还在，检查一下两个链接是不是同一个对话、号段对不对。")
+                        return
+                    if not _rmsgs:
+                        await event.reply("这段里没有带图片/视频的消息，追加模式还在，换一段再发。")
+                        return
+                    for _m in _rmsgs:
+                        append_state["items"].append((None, _m))
+                    append_state["last_arrival"] = time.time()
+                    if append_state.get("flush_task") is None or append_state["flush_task"].done():
+                        append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
+                    await event.reply(
+                        f"号段已收到：{_start}～{_end} 共 {len(_rmsgs)} 个文件加入追加，发完点“发完了”立刻开始，不点就等 60 秒没新文件自动开始，重复的会自动跳过。",
+                        buttons=[[Button.inline("✅ 发完了，开始追加", b"append_flush")]])
+                    return
+                _old = append_state.get("range_task")
+                if _old is not None and not _old.done():
+                    _old.cancel()
+                append_state["range_pending"] = (_uid, _mid, event)
+                append_state["range_task"] = asyncio.create_task(_range_pending_timeout())
+                await event.reply("已收到第一条链接，等第二条（10 秒内）凑成号段；只发一条的话 10 秒后处理，会先试两个 /start 之间的一批，找不到再按单条处理。")
+                return
         # 2) 直接发的链接
         if src_ref is None and event.message.text:
             src_ref, src_post_id = parse_link(event.message.text)
@@ -3208,8 +3459,9 @@ async def main():
                     _t.cancel()
                 append_state["task"] = asyncio.create_task(_append_timeout(event))
                 await event.reply(
-                    f"追加模式：发要追加到这个帖子的文件或外面频道的链接，5 分钟内有效\n帖子：{src_ref}/{src_post_id}\n发完等 5 秒就开始追加，重复的会自动跳过。",
-                    buttons=[[Button.inline("❌ 取消追加", b"append_cancel")]])
+                    f"追加模式：发要追加到这个帖子的文件或外面频道的链接，5 分钟内有效\n帖子：{src_ref}/{src_post_id}\n发完点“发完了”立刻开始追加，不点就等 60 秒没新文件自动开始，重复的会自动跳过。",
+                    buttons=[[Button.inline("✅ 发完了，开始追加", b"append_flush")],
+                             [Button.inline("❌ 取消追加", b"append_cancel")]])
                 return
         # 追加模式里发外面频道的链接：不走正常搬运，服务器按链接把帖子取下来，媒体放进追加缓冲，
         # 手机不用下载。自己频道的链接上面已经处理过了（进追加模式），到这里的都是外面频道的。
@@ -3255,10 +3507,30 @@ async def main():
                 append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
             _n_total = len(_link_media) + _n_comment
             _cmt_txt = f"（含评论区 {_n_comment} 个）" if _n_comment else ""
-            await event.reply(f"链接已收到：{_n_total} 个文件加入追加{_cmt_txt}，等 5 秒就开始追加，重复的会自动跳过。")
+            await event.reply(
+                f"链接已收到：{_n_total} 个文件加入追加{_cmt_txt}，发完点“发完了”立刻开始，不点就等 60 秒没新文件自动开始，重复的会自动跳过。",
+                buttons=[[Button.inline("✅ 发完了，开始追加", b"append_flush")]])
             return
         if append_state.get("target") is not None:
             _append_clear()
+        # 正常搬运模式里发 Bot 对话的 tg://openmessage 链接：先试两个 /start 之间的一批，
+        # 找到就整批当一次搬运（只搬这些 ID，不展开相册、不读评论串；>=10 个走预览+评论，<10 个直接一组）。
+        # 找不到 /start 边界就按老办法单条搬。
+        if not _is_forward and isinstance(src_ref, int) and src_ref > 0:
+            _batch = await _detect_start_batch(src_ref, src_post_id)
+            if _batch:
+                _bkey = (str(src_ref), "batch", _batch[0].id, _batch[-1].id)
+                _now2 = time.time()
+                if _bkey in recent and _now2 - recent[_bkey] < 300:
+                    await event.reply("这批 5 分钟内已经搬过/正在搬，跳过。")
+                    return
+                recent[_bkey] = _now2
+                _bids = sorted(m.id for m in _batch)
+                job_seq["n"] += 1
+                await queue.put((event, src_ref, src_post_id, job_seq["n"], _is_forward, _bids))
+                print(f"已入队（/start 批次）：{src_ref} / {_bids[0]}～{_bids[-1]} 共 {len(_bids)} 个，队列 {queue.qsize()} 条", flush=True)
+                await event.reply(f"已识别到两个 /start 之间的一批：共 {len(_bids)} 个文件，开始搬。")
+                return
         key = (str(src_ref), src_post_id)
         now = time.time()
         if key in recent and now - recent[key] < 300:
@@ -3297,6 +3569,18 @@ async def main():
             return
         data = (event.data or b"").decode(errors="ignore")
         # 无来源批量选项：1 正常转发 / 2 预览+评论
+        # 追加模式的“发完了”：不等 60 秒空闲，立刻冲刷
+        if data == "append_flush":
+            if append_state.get("target") is not None and append_state.get("items"):
+                append_state["last_arrival"] = 0
+                if append_state.get("flush_task") is None or append_state["flush_task"].done():
+                    append_state["flush_task"] = asyncio.create_task(flush_append_buffer())
+                await event.answer("收到，马上开始追加。")
+            elif append_state.get("target") is not None:
+                await event.answer("还没收到文件，先发文件再点。")
+            else:
+                await event.answer("追加已经不在等了。")
+            return
         # 追加模式的“取消追加”：退出追加模式，收到的文件不追加
         if data == "append_cancel":
             if append_state.get("target") is not None:
