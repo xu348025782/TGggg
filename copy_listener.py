@@ -1711,6 +1711,9 @@ async def main():
         "min_free_mb": int(_saved_settings.get("min_free_mb", args.min_free_mb or 500)),
         "daily_report_hour": int(_saved_settings.get("daily_report_hour", args.daily_report_hour if args.daily_report_hour is not None else 8)),
         "bound_channels": list(_saved_settings.get("bound_channels", []) or []),
+        "sync_channels": list(_saved_settings.get("sync_channels", []) or []),
+        "sync_delay_hours": int(_saved_settings.get("sync_delay_hours", 12)),
+        "sync_idle_minutes": int(_saved_settings.get("sync_idle_minutes", 5)),
     }
     # 启动参数如果和默认值不一样，说明这次是特意传的，存下来
     if args.traffic_limit_gb:
@@ -1788,11 +1791,11 @@ async def main():
                 lang_code="",
                 commands=[
                     _tl_types.BotCommand(command="start", description="打开菜单"),
-                    _tl_types.BotCommand(command="set_dest", description="设目标频道"),
-                    _tl_types.BotCommand(command="dest", description="看当前目标频道"),
-                    _tl_types.BotCommand(command="traffic", description="看流量"),
-                    _tl_types.BotCommand(command="today", description="看今天流量"),
                     _tl_types.BotCommand(command="progress", description="看搬运进度"),
+                    _tl_types.BotCommand(command="dest", description="看当前目标频道"),
+                    _tl_types.BotCommand(command="set_dest", description="设目标频道"),
+                    _tl_types.BotCommand(command="today", description="看今天流量"),
+                    _tl_types.BotCommand(command="traffic", description="看流量"),
                     _tl_types.BotCommand(command="cancel", description="取消搬运"),
                     _tl_types.BotCommand(command="help", description="帮助"),
                 ]))
@@ -1821,9 +1824,11 @@ async def main():
         while True:
             _item = await queue.get()
             event, src_ref, src_post_id, _jid = _item[0], _item[1], _item[2], _item[3]
-            # 第 5 个是“是不是转发来的”，第 6 个是“只搬这几个 ID”（转发了相册其中几张时）
+            # 第 5 个是“是不是转发来的”，第 6 个是“只搬这几个 ID”（转发了相册其中几张时），
+            # 第 7 个是“搬到哪个频道”（同步任务带的本源目标，手动搬运没有这一项）
             _is_forward = _item[4] if len(_item) > 4 else True
             _only_ids = _item[5] if len(_item) > 5 else None
+            _dest_override = _item[6] if len(_item) > 6 else None
             tmpdir = Path(tempfile.mkdtemp(prefix="copy_listener_"))
             job_state["running"] = True
             job_state["kind"] = "copy"
@@ -1839,7 +1844,8 @@ async def main():
                 job_state["desc"] = f"{src_ref}/{src_post_id}"
             job_state["progress"] = "刚开始，正在搬帖子本身…"
             try:
-                dest_now = dest_holder["channel"]
+                # 同步任务带了本源目标就用它，否则用当前全局目标
+                dest_now = _dest_override or dest_holder["channel"]
                 if not dest_now:
                     await event.reply("还没设目标频道，先发 /set_dest @新频道 来设，设好再转发这条。")
                     continue
@@ -2342,6 +2348,154 @@ async def main():
             _b = forward_buffer.get(gid)
             if _b:
                 _b["task"] = None
+
+    # --- 同步频道：源频道有新帖子就自动搬，隔 12 小时 ---
+    # 流程：新帖子先收进 sync_buffer，等 sync_idle_minutes（默认 5 分钟）没新帖子，
+    # 算一波发完了，按第一条的发布时间 + sync_delay_hours（默认 12 小时）排进 sync_pending；
+    # 调度器每分钟检查，到时间的入队搬运（走正常搬运逻辑，预览+评论规则照旧）。
+    # last_id 只有入队搬运后才往前推，漏掉的由定时补扫捞回来；重启丢的待搬批次，
+    # 补扫会按 last_id 重新收进来再排，不会丢。
+    class _SyncEvent:
+        """同步任务用的 event：reply 发到主号的 Bot 私聊，搬运进度照常通知。"""
+        def __init__(self):
+            pass
+        async def reply(self, text, buttons=None):
+            if bot_client is None:
+                return
+            try:
+                await bot_client.send_message(master_id, text, buttons=buttons)
+            except Exception:
+                pass
+
+    sync_buffer = {}  # key -> {"items": [msg], "last_arrival": float, "task": Task|None, "src": cid, "first_date": datetime}
+    sync_pending = []  # [{"src": cid, "ids": [msg_id...], "first_date": datetime, "due": float}]
+    sync_seen = set()  # (src_id, msg_id)：已收进缓冲或待搬队列的，补扫和新帖都不要重复收
+    _sync_event = _SyncEvent()
+
+    def _sync_dest_name(dest_id):
+        """同步目标频道的名字：先在已绑定里找，找不到就显示编号。"""
+        if not dest_id:
+            return "还没设"
+        for _c in (settings_holder.get("bound_channels", []) or []):
+            if str(_c.get("id")) == str(dest_id):
+                return _c.get("title") or str(dest_id)
+        return str(dest_id)
+
+    def _sync_advance_last(src_id, max_id):
+        s = settings_holder.get("sync_channels", []) or []
+        for c in s:
+            if str(c.get("id")) == str(src_id):
+                if int(c.get("last_id") or 0) < int(max_id):
+                    c["last_id"] = int(max_id)
+                    persist_settings()
+                break
+
+    def _sync_buffer_add(msg, src_id):
+        _key_id = (str(src_id), int(msg.id))
+        if _key_id in sync_seen:
+            return
+        sync_seen.add(_key_id)
+        _gid = getattr(msg, "grouped_id", None)
+        _key = _gid if _gid else f"single:{msg.id}"
+        _buf = sync_buffer.get(_key)
+        if _buf is None:
+            _buf = sync_buffer[_key] = {"items": [], "last_arrival": time.time(), "task": None,
+                                        "src": src_id, "first_date": getattr(msg, "date", None)}
+            _buf["task"] = asyncio.create_task(flush_sync_buffer(_key))
+        if all(m.id != msg.id for m in _buf["items"]):
+            _buf["items"].append(msg)
+        _buf["last_arrival"] = time.time()
+
+    async def flush_sync_buffer(key):
+        """等 sync_idle_minutes 没新帖子，算一波发完了，按第一条发布时间 + 12 小时排队。"""
+        try:
+            _idle = float(settings_holder.get("sync_idle_minutes", 5)) * 60.0
+            while True:
+                await asyncio.sleep(5)
+                _buf = sync_buffer.get(key)
+                if not _buf or not _buf["items"]:
+                    return
+                if time.time() - _buf["last_arrival"] >= _idle:
+                    break
+            _buf = sync_buffer.pop(key, None)
+            if not _buf or not _buf["items"]:
+                return
+            _items = sorted(_buf["items"], key=lambda m: m.id)
+            _ids = [m.id for m in _items]
+            _first = _buf.get("first_date") or _items[0].date
+            _delay = float(settings_holder.get("sync_delay_hours", 12)) * 3600.0
+            _due = _first.timestamp() + _delay if _first is not None else time.time()
+            if _due < time.time():
+                _due = time.time()
+            sync_pending.append({"src": _buf["src"], "ids": _ids, "first_date": _first, "due": _due})
+            print(f"同步：源 {_buf['src']} 收齐 {len(_ids)} 条，排到 {_due} 搬", flush=True)
+        finally:
+            _b = sync_buffer.get(key)
+            if _b:
+                _b["task"] = None
+
+    async def sync_scheduler_loop():
+        """每分钟检查一次，到时间的同步批次入队搬运。"""
+        while True:
+            try:
+                await asyncio.sleep(60)
+                _now = time.time()
+                _due_items = [p for p in sync_pending if p["due"] <= _now]
+                for _p in _due_items:
+                    sync_pending.remove(_p)
+                    # 每个同步源有自己的目标频道；没设的用当前全局目标
+                    _src_rec = next((c for c in (settings_holder.get("sync_channels", []) or [])
+                                     if str(c.get("id")) == str(_p["src"])), None)
+                    _dest = (_src_rec or {}).get("dest") or dest_holder.get("channel")
+                    if not _dest:
+                        print("同步：没设目标频道，这批先放回排队", flush=True)
+                        sync_pending.append(_p)
+                        continue
+                    _ids = _p["ids"]
+                    job_seq["n"] += 1
+                    await queue.put((_sync_event, _p["src"], _ids[0], job_seq["n"], True, _ids, str(_dest)))
+                    _sync_advance_last(_p["src"], max(_ids))
+                    for _id in _ids:
+                        sync_seen.discard((str(_p["src"]), int(_id)))
+                    print(f"同步已入队：{_p['src']} / {_ids[0]}～{_ids[-1]} 共 {len(_ids)} 条 → {_dest}，队列 {queue.qsize()} 条", flush=True)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                print(f"同步调度出错：{e}", flush=True)
+
+    async def sync_catchup_loop():
+        """每 10 分钟补扫一次：源频道里编号大于 last_id 的帖子，漏掉的捞回来。"""
+        while True:
+            try:
+                await asyncio.sleep(600)
+                _sync = list(settings_holder.get("sync_channels", []) or [])
+                for _c in _sync:
+                    _cid = _c.get("id")
+                    _last = int(_c.get("last_id") or 0)
+                    try:
+                        _ent = await client.get_entity(parse_dest(str(_cid)))
+                        _new = []
+                        async for _m in client.iter_messages(_ent, min_id=_last, reverse=True, limit=100):
+                            if _m.id <= _last:
+                                continue
+                            if getattr(_m, "action", None) is not None:
+                                continue
+                            if not getattr(_m, "media", None) and not (getattr(_m, "text", None) or "").strip():
+                                continue
+                            _new.append(_m)
+                        for _m in _new:
+                            _sync_buffer_add(_m, _cid)
+                        if _new:
+                            print(f"同步补扫：{_cid} 捞回 {len(_new)} 条", flush=True)
+                    except Exception as e:
+                        print(f"同步补扫 {_cid} 出错：{e}", flush=True)
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                print(f"同步补扫出错：{e}", flush=True)
+
+    asyncio.create_task(sync_scheduler_loop())
+    asyncio.create_task(sync_catchup_loop())
 
     # --- 追加到评论区：发自己频道帖子的链接，再发文件，就把文件追加到那个帖子的评论区 ---
     # 用户已不再搬自己频道的内容，所以自己频道链接 = 直接追加，不用再问。
@@ -2899,13 +3053,10 @@ async def main():
     async def send_menu(event):
         """Bot 菜单：/start 后显示，点按钮设置，不用记命令。"""
         b = settings_holder.get("bound_channels", []) or []
+        s = settings_holder.get("sync_channels", []) or []
         rows = []
-        # 绑定频道切换：每行两个，点一下就切过去
-        for _i in range(0, min(len(b), 8), 2):
-            _pair = b[_i:_i + 2]
-            rows.append([Button.inline(f"📺 {c.get('title') or c.get('id')}", f"dest:{c.get('id')}".encode()[:64]) for c in _pair])
         rows.append([Button.inline("📈 进度", b"menu_progress")])
-        rows.append([Button.inline("➕ 绑定新频道", b"bind_new"), Button.inline("🗑️ 删除绑定", b"del_bind")])
+        rows.append([Button.inline("搬运设置", b"menu_channels"), Button.inline("同步设置", b"menu_sync")])
         rows.append([Button.inline("📊 流量相关", b"menu_traffic_sub"), Button.inline("⚙️ 设置", b"menu_settings")])
         rows.append([Button.inline("❓ 帮助", b"menu_help"), Button.inline("❌ 取消搬运", b"menu_cancel")])
         _d_raw = dest_holder["channel"]
@@ -2927,8 +3078,50 @@ async def main():
                 except Exception:
                     _d = str(_d_raw)
         await event.reply(
-            f"菜单（当前目标：{_d}，已绑 {len(b)} 个频道）\n"
+            f"菜单（当前目标：{_d}，已绑 {len(b)} 个频道，同步 {len(s)} 个频道）\n"
             f"点下面按钮切换频道或改设置，改完重启也记得住。",
+            buttons=rows)
+
+    async def send_channels_menu(event):
+        """搬运频道子菜单：绑定的频道每行两个，点一下就切换目标频道。"""
+        b = settings_holder.get("bound_channels", []) or []
+        rows = []
+        for _i in range(0, min(len(b), 8), 2):
+            _pair = b[_i:_i + 2]
+            rows.append([Button.inline(f"📺 {c.get('title') or c.get('id')}", f"dest:{c.get('id')}".encode()[:64]) for c in _pair])
+        rows.append([Button.inline("➕ 绑定新频道", b"bind_new"), Button.inline("🗑️ 删除绑定", b"del_bind")])
+        rows.append([Button.inline("↩️ 返回菜单", b"menu_back")])
+        _d_raw = dest_holder["channel"]
+        _d = "还没设"
+        if _d_raw:
+            _found = next((c.get("title") for c in b if str(c.get("id")) == str(_d_raw)), None)
+            _d = _found or str(_d_raw)
+        await event.respond(
+            f"搬运频道（{len(b)} 个，最多 8 个）\n当前目标：{_d}\n点一下切换目标频道。",
+            buttons=rows)
+
+    async def send_sync_menu(event):
+        """同步频道子菜单：同步源频道每行两个，和搬运频道一个格式；数量不限。
+        每个源后面跟它同步到的目标频道，点一下看详情、改目标。"""
+        s = settings_holder.get("sync_channels", []) or []
+        rows = []
+        for _i in range(0, len(s), 2):
+            _pair = s[_i:_i + 2]
+            _btns = []
+            for c in _pair:
+                _dn = _sync_dest_name(c.get("dest") or dest_holder.get("channel"))
+                _btns.append(Button.inline(f"📺 {c.get('title') or c.get('id')} → {_dn}", f"sync_info:{c.get('id')}".encode()[:64]))
+            rows.append(_btns)
+        rows.append([Button.inline("➕ 添加源频道", b"sync_add"), Button.inline("🗑️ 删除同步频道", b"sync_del")])
+        rows.append([Button.inline("↩️ 返回菜单", b"menu_back")])
+        _d_raw = dest_holder["channel"]
+        _d = "还没设"
+        if _d_raw:
+            _b = settings_holder.get("bound_channels", []) or []
+            _found = next((c.get("title") for c in _b if str(c.get("id")) == str(_d_raw)), None)
+            _d = _found or str(_d_raw)
+        await event.respond(
+            f"同步频道（{len(s)} 个，不限数量）",
             buttons=rows)
 
     async def process_event(event):
@@ -2970,7 +3163,37 @@ async def main():
                 b.append({"id": str(new_dest), "title": title})
                 settings_holder["bound_channels"] = b
                 persist_settings()
-                await event.reply(f"已绑定：{title}（{new_dest}），以后在菜单里点一下就能切过去。")
+                await event.reply(f"已绑定：{title}（{new_dest}）")
+                await send_channels_menu(event)
+                return
+            if ptype == "sync_add":
+                new_dest = parse_dest(text)
+                try:
+                    ent = await client.get_entity(new_dest)
+                    title = getattr(ent, "title", None) or getattr(ent, "username", None) or str(new_dest)
+                except Exception as e:
+                    await event.reply(f"添加失败，找不到这个频道：{e}")
+                    return
+                s = settings_holder.get("sync_channels", []) or []
+                if any(str(c.get("id")) == str(new_dest) for c in s):
+                    await event.reply(f"这个频道已经在同步了：{title}（{new_dest}）")
+                    return
+                # 只搬加上之后的新帖子：记下当前最新一条的编号，不补历史
+                _last_id = 0
+                try:
+                    _latest = await client.get_messages(ent, limit=1)
+                    if _latest:
+                        _last_id = _latest[0].id
+                except Exception:
+                    _last_id = 0
+                s.append({"id": str(new_dest), "title": title, "last_id": _last_id,
+                          "dest": str(dest_holder.get("channel")) if dest_holder.get("channel") else None})
+                settings_holder["sync_channels"] = s
+                persist_settings()
+                await event.reply(
+                    f"已添加同步频道：{title}（{new_dest}）\n"
+                    f"同步到：{_sync_dest_name(dest_holder.get('channel'))}")
+                await send_sync_menu(event)
                 return
             if ptype == "traffic_limit":
                 try:
@@ -3303,8 +3526,10 @@ async def main():
                 f"磁盘剩余低于 {settings_holder['min_free_mb']}MB 就停。\n"
                 f"当前磁盘剩余约 {free:.0f}MB。发完一批立即删，不会一直占着。")
             return
-        # 追加模式进行中：发来的文件（转发或直接上传）都收进追加缓冲，不走正常搬运
-        if append_state.get("target") is not None and event.message.media:
+        # 追加模式进行中：发来的文件（转发或直接上传）都收进追加缓冲，不走正常搬运。
+        # 只收真正带可下载文件的消息；链接的网页预览也算 media，但没有 file，
+        # 必须放过去走后面的链接解析，不然会把链接消息本身收进来、追加时因无文件被跳过。
+        if append_state.get("target") is not None and getattr(event.message, "file", None) is not None:
             # 追加正在跑的时候，5 分钟到了也不清、不取消正在跑的，让后到的继续排队；
             # 只有没在跑的时候超时才退出（和 _append_timeout 的逻辑一致）
             _flushing = append_state.get("flush_task") is not None and not append_state["flush_task"].done()
@@ -3654,6 +3879,113 @@ async def main():
             await event.answer("已删除")
             await event.edit(f"已删除绑定：{target}\n{bound_list_text()}")
             return
+        if data == "menu_channels":
+            await event.answer()
+            await send_channels_menu(event)
+            return
+        if data == "menu_sync":
+            await event.answer()
+            await send_sync_menu(event)
+            return
+        if data == "sync_add":
+            pending_input["type"] = "sync_add"
+            await event.answer()
+            await event.respond("发一个要同步的源频道过来，比如 @对方频道 或 -1001234567890")
+            return
+        if data == "sync_del":
+            await event.answer()
+            s = settings_holder.get("sync_channels", []) or []
+            if not s:
+                await event.respond("还没加同步频道，没什么可删的。")
+                return
+            rows = []
+            for c in s:
+                rows.append([Button.inline(f"❌ {c.get('title') or c.get('id')}", f"sync_unbind:{c.get('id')}".encode()[:64])])
+            rows.append([Button.inline("↩️ 返回菜单", b"menu_back")])
+            await event.respond("点一下要删除的同步频道：", buttons=rows)
+            return
+        if data.startswith("sync_unbind:"):
+            target = data[12:]
+            s = settings_holder.get("sync_channels", []) or []
+            ns = [c for c in s if str(c.get("id")) != str(target)]
+            if len(ns) == len(s):
+                await event.answer("没找到这个同步频道")
+                return
+            settings_holder["sync_channels"] = ns
+            persist_settings()
+            # 删掉这个源还没搬的待办批次和已收标记，不留孤儿
+            _kept = [p for p in sync_pending if str(p.get("src")) != str(target)]
+            _dropped = len(sync_pending) - len(_kept)
+            sync_pending[:] = _kept
+            for _k in [k for k in sync_seen if str(k[0]) == str(target)]:
+                sync_seen.discard(_k)
+            for _k in [k for k in list(sync_buffer.keys())]:
+                if str(sync_buffer[_k].get("src")) == str(target):
+                    sync_buffer.pop(_k, None)
+            await event.answer("已删除")
+            await event.edit(f"已删除同步频道：{target}\n还剩 {len(ns)} 个同步频道。" + (f"（清掉 {_dropped} 批待搬）" if _dropped else ""))
+            return
+        if data.startswith("sync_info:"):
+            target = data[10:]
+            s = settings_holder.get("sync_channels", []) or []
+            _c = next((c for c in s if str(c.get("id")) == str(target)), None)
+            if _c is None:
+                await event.answer("没找到这个同步频道")
+                return
+            _last = _c.get("last_id") or 0
+            _pend = sum(1 for _p in sync_pending if str(_p.get("src")) == str(target))
+            _dest = _c.get("dest") or dest_holder.get("channel")
+            _dname = _sync_dest_name(_dest)
+            await event.answer()
+            await event.respond(
+                f"同步频道：{_c.get('title') or _c.get('id')}（{_c.get('id')}）\n"
+                f"同步到：{_dname}\n"
+                f"已同步到第 {_last} 条，排队等搬的有 {_pend} 批。",
+                buttons=[
+                    [Button.inline("🔄 改目标频道", f"sync_dest:{target}".encode()[:64])],
+                    [Button.inline("🗑️ 删除这个同步", f"sync_unbind:{target}".encode()[:64])],
+                    [Button.inline("↩️ 返回同步设置", b"menu_sync")],
+                ])
+            return
+        if data.startswith("sync_dest:"):
+            target = data[10:]
+            s = settings_holder.get("sync_channels", []) or []
+            _c = next((c for c in s if str(c.get("id")) == str(target)), None)
+            if _c is None:
+                await event.answer("没找到这个同步频道")
+                return
+            b = settings_holder.get("bound_channels", []) or []
+            if not b:
+                await event.answer()
+                await event.respond("还没绑目标频道，先去搬运设置里绑一个。")
+                return
+            rows = []
+            for _i in range(0, min(len(b), 8), 2):
+                _pair = b[_i:_i + 2]
+                rows.append([Button.inline(f"📺 {c.get('title') or c.get('id')}", f"sync_pickdest:{target}:{c.get('id')}".encode()[:64]) for c in _pair])
+            rows.append([Button.inline("↩️ 返回", f"sync_info:{target}".encode()[:64])])
+            await event.answer()
+            await event.respond(f"“{_c.get('title') or _c.get('id')}”同步到哪个频道？点一下：", buttons=rows)
+            return
+        if data.startswith("sync_pickdest:"):
+            _rest = data[14:]
+            if ":" not in _rest:
+                await event.answer("参数不对")
+                return
+            _src, _did = _rest.rsplit(":", 1)
+            s = settings_holder.get("sync_channels", []) or []
+            _c = next((c for c in s if str(c.get("id")) == str(_src)), None)
+            if _c is None:
+                await event.answer("没找到这个同步频道")
+                return
+            _c["dest"] = str(_did)
+            persist_settings()
+            _dname = _sync_dest_name(_did)
+            await event.answer(f"已改成同步到{_dname}")
+            await event.edit(
+                f"同步频道：{_c.get('title') or _c.get('id')}（{_c.get('id')}）\n"
+                f"同步到：{_dname}")
+            return
         if data == "menu_traffic_sub":
             await event.answer()
             _d_raw = dest_holder["channel"]
@@ -3747,6 +4079,16 @@ async def main():
 
     @client.on(events.NewMessage)
     async def handler(event):
+        # 同步源频道的新帖子：先收进同步缓冲，不走正常搬运流程
+        _sync = settings_holder.get("sync_channels", []) or []
+        _sent = next((c for c in _sync if str(c.get("id")) == str(event.chat_id)), None)
+        if _sent is not None:
+            _msg = event.message
+            if _msg is not None and _msg.id > int(_sent.get("last_id") or 0):
+                if getattr(_msg, "action", None) is None:
+                    if getattr(_msg, "media", None) or (getattr(_msg, "text", None) or "").strip():
+                        _sync_buffer_add(_msg, _sent.get("id"))
+            return
         # 用户号只认两处：自己的收藏夹（chat_id == 自己），或主号发给这个号的私聊
         # 注意：收藏夹里的消息是你自己发出去的，out=True，所以不能只听 incoming
         # 关键：发给 Bot 的消息也是 is_private + sender 是主号，但 chat_id 是 Bot 的 ID，
